@@ -1,0 +1,155 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="theme-color" content="#176b4d">
+<title>FoodTech Academic Hub</title>
+<style>
+:root{--p:#176b4d;--bg:#f4f7f5;--card:#fff;--text:#18231f;--muted:#65736d;--line:#dfe7e3;--soft:#e8f3ee}
+*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--text);font-family:Arial,sans-serif}
+header{background:linear-gradient(135deg,#0f5139,var(--p));color:white;padding:22px 18px}
+header h1{margin:0 0 5px;font-size:25px}header p{margin:0;opacity:.9}
+nav{display:flex;gap:7px;overflow-x:auto;padding:10px;background:white;border-bottom:1px solid var(--line);position:sticky;top:0;z-index:10}
+nav button{border:0;border-radius:10px;background:var(--soft);color:#0f5139;font-weight:700;padding:10px 12px;white-space:nowrap}
+main{max-width:1080px;margin:auto;padding:18px}.page{display:none}.page.active{display:block}
+.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(205px,1fr));gap:14px}
+.card{background:var(--card);border:1px solid var(--line);border-radius:16px;padding:17px;box-shadow:0 3px 14px #163d2a0b}
+.card h3{margin:0 0 8px}.muted{color:var(--muted)}.stat{font-size:27px;font-weight:800;margin-top:4px}
+button.primary,button.secondary{border:0;border-radius:10px;padding:11px 14px;font-weight:700;cursor:pointer}
+button.primary{background:var(--p);color:#fff}button.secondary{background:var(--soft);color:#0f5139}
+select,input{width:100%;padding:11px;border:1px solid #cdd9d3;border-radius:10px;background:#fff;margin:5px 0 12px;font:inherit}
+label{font-weight:700;font-size:14px}.tag{display:inline-block;background:var(--soft);color:#0f5139;border-radius:20px;padding:5px 8px;margin:3px;font-size:12px;font-weight:700}
+.question{font-size:18px;font-weight:700;line-height:1.4;margin:12px 0}.option{display:block;padding:12px;border:1px solid var(--line);border-radius:10px;margin:8px 0;cursor:pointer}.option:hover{background:#f0f7f3}
+.feedback{padding:12px;border-radius:10px;margin:12px 0}.good{background:#e7f6ed;color:#155c3f}.bad{background:#fff0ef;color:#8b2f2f}
+.chat{height:260px;overflow:auto;border:1px solid var(--line);border-radius:12px;background:#fafcfb;padding:10px}.msg{padding:10px;border-radius:10px;margin:7px 0;max-width:92%}.bot{background:#e8f3ee}.user{background:#dcefe7;margin-left:auto}
+table{width:100%;border-collapse:collapse}th,td{text-align:left;padding:10px;border-bottom:1px solid var(--line)}
+.notice{padding:12px;border-radius:12px;background:#fff8df;border:1px solid #f0df9a}.small{font-size:13px}.hidden{display:none}
+</style>
+</head>
+<body>
+<header><h1>🥗 FoodTech Academic Hub</h1><p>Learn • Practice • Test • Improve — 100 Level prototype</p></header>
+<nav>
+<button data-page="home">Home</button><button data-page="courses">Courses</button><button data-page="practice">Practice</button><button data-page="mock">Mock Exam</button><button data-page="tutor">AI Tutor</button><button data-page="progress">Progress</button><button data-page="admin">Admin</button>
+</nav>
+<main>
+<section id="home" class="page active">
+<h2>Welcome, FoodTech Scholar 👋</h2><p class="muted">A mobile-first academic companion for Food Technology students.</p>
+<div class="grid">
+<div class="card"><h3>📚 Courses</h3><p class="muted">Explore sample 100L Food Technology courses and topics.</p><button class="secondary" data-go="courses">Explore</button></div>
+<div class="card"><h3>📝 Practice</h3><p class="muted">Practice topic-based questions with instant feedback.</p><button class="secondary" data-go="practice">Start</button></div>
+<div class="card"><h3>🎯 Mock Exams</h3><p class="muted">Generate a mock from the question bank.</p><button class="secondary" data-go="mock">Generate</button></div>
+<div class="card"><h3>🤖 AI Tutor</h3><p class="muted">Get simple explanations and examples.</p><button class="secondary" data-go="tutor">Ask</button></div>
+</div>
+<div class="card" style="margin-top:14px"><h3>📈 Your snapshot</h3><div class="grid">
+<div><span class="muted">Practice average</span><div class="stat" id="homeAvg">0%</div></div>
+<div><span class="muted">Questions answered</span><div class="stat" id="homeQs">0</div></div>
+<div><span class="muted">Mocks completed</span><div class="stat" id="homeMocks">0</div></div>
+<div><span class="muted">Streak</span><div class="stat">1 🔥</div></div>
+</div></div>
+<div class="notice" style="margin-top:14px"><b>Prototype:</b> courses and questions are sample content for testing, not official university curriculum.</div>
+</section>
+
+<section id="courses" class="page"><h2>📚 Food Technology Courses</h2><div id="courseGrid" class="grid"></div></section>
+
+<section id="practice" class="page"><h2>📝 Topic Practice</h2>
+<div class="card"><label>Course</label><select id="practiceCourse"></select><label>Topic</label><select id="practiceTopic"></select><button class="primary" id="startPractice">Start Practice</button></div>
+<div id="practiceBox" class="card hidden" style="margin-top:14px"></div></section>
+
+<section id="mock" class="page"><h2>🎯 Mock Exam Generator</h2>
+<div class="card"><label>Course</label><select id="mockCourse"></select><label>Number of questions</label><select id="mockCount"><option value="5">5</option><option value="10">10</option><option value="15">15</option></select><label>Difficulty</label><select id="mockDifficulty"><option>Mixed</option><option>Easy</option><option>Medium</option><option>Hard</option></select><button class="primary" id="startMock">Generate Mock</button><p class="muted small">Prototype uses the local sample question bank.</p></div>
+<div id="mockBox" class="card hidden" style="margin-top:14px"></div></section>
+
+<section id="tutor" class="page"><h2>🤖 AI Tutor</h2>
+<div class="card"><p class="muted">Demo tutor. Production will connect to an AI API and approved Food Technology knowledge base.</p>
+<div class="chat" id="chat"><div class="msg bot">Hi! Ask me about food science, nutrition, chemistry, microbiology, mathematics, or physics. Try: “What is water activity?”</div></div>
+<input id="tutorInput" placeholder="Ask a question..." autocomplete="off"><button class="primary" id="askTutor">Ask Tutor</button></div></section>
+
+<section id="progress" class="page"><h2>📊 My Progress</h2>
+<div class="grid">
+<div class="card"><span class="muted">Practice average</span><div class="stat" id="progressAvg">0%</div></div>
+<div class="card"><span class="muted">Questions answered</span><div class="stat" id="progressQs">0</div></div>
+<div class="card"><span class="muted">Mock exams</span><div class="stat" id="progressMocks">0</div></div>
+<div class="card"><span class="muted">Best score</span><div class="stat" id="progressBest">0%</div></div>
+</div>
+<div class="card" style="margin-top:14px"><h3>🎯 Recommendation</h3><p id="recommendation">Complete your first practice session to receive a recommendation.</p></div></section>
+
+<section id="admin" class="page"><h2>👨🏽‍💼 Academic Director Dashboard</h2>
+<div class="grid">
+<div class="card"><span class="muted">Demo students</span><div class="stat">128</div></div>
+<div class="card"><span class="muted">Question bank</span><div class="stat" id="adminQuestions">0</div></div>
+<div class="card"><span class="muted">Demo mocks</span><div class="stat">214</div></div>
+<div class="card"><span class="muted">Courses</span><div class="stat" id="adminCourses">0</div></div>
+</div>
+<div class="card" style="margin-top:14px"><h3>Management</h3><button class="secondary" id="addQuestion">➕ Add demo question</button> <button class="secondary" id="announce">📢 Create announcement</button> <button class="secondary" id="manageCourses">📚 Course manager</button><p class="muted small">Production admin tools require secure authentication and a real database.</p></div></section>
+</main>
+
+<script>
+"use strict";
+const courses=[
+{name:"Introduction to Food Science",topics:["Food Components","Water in Foods","Food Processing Basics"],questions:[
+{topic:"Food Components",q:"Which is a major nutrient group?",o:["Carbohydrates","Pigments","Water only","Food additives only"],a:0,e:"Carbohydrates are one of the major nutrient groups."},
+{topic:"Water in Foods",q:"Water activity is most closely related to the availability of water for:",o:["Microbial growth and reactions","Food color only","Protein naming","Packaging design only"],a:0,e:"Water activity describes how available water is for microbial growth and reactions."},
+{topic:"Food Processing Basics",q:"Why is blanching commonly used before freezing some vegetables?",o:["To increase microbes","To inactivate enzymes","To remove all nutrients","To sterilize every food"],a:1,e:"Blanching helps inactivate enzymes that can cause quality changes."}]},
+{name:"General Chemistry",topics:["Atomic Structure","Chemical Bonding","Acids and Bases"],questions:[
+{topic:"Atomic Structure",q:"The atomic number of an element equals the number of:",o:["Protons","Neutrons","Molecules","Nucleons only"],a:0,e:"Atomic number is the number of protons."},
+{topic:"Chemical Bonding",q:"A bond formed primarily by transfer of electrons is:",o:["Covalent","Ionic","Hydrogen","Peptide"],a:1,e:"Ionic bonding involves electron transfer and attraction between ions."},
+{topic:"Acids and Bases",q:"At ordinary conditions, a solution with pH 3 is:",o:["Acidic","Neutral","Basic","Always pure water"],a:0,e:"A pH below 7 is acidic on the usual aqueous scale."}]},
+{name:"Basic Biology",topics:["Cell Biology","Microorganisms","Genetics"],questions:[
+{topic:"Cell Biology",q:"Which structure controls many activities of a typical eukaryotic cell?",o:["Nucleus","Cell wall","Ribosome","Flagellum"],a:0,e:"The nucleus contains genetic material and regulates many cellular activities."},
+{topic:"Microorganisms",q:"Bacteria are generally classified as:",o:["Prokaryotes","Mammals","Vascular plants","Protozoa"],a:0,e:"Bacteria are prokaryotic microorganisms."},
+{topic:"Genetics",q:"DNA primarily stores:",o:["Hereditary information","Only water","Food color","Heat energy"],a:0,e:"DNA stores genetic information."}]},
+{name:"Mathematics for Food Technology",topics:["Algebra","Functions","Differentiation"],questions:[
+{topic:"Algebra",q:"If 3x + 6 = 18, what is x?",o:["2","3","4","6"],a:2,e:"Subtract 6: 3x=12. Divide by 3: x=4."},
+{topic:"Functions",q:"If f(x)=2x+1, what is f(3)?",o:["5","6","7","8"],a:2,e:"f(3)=2(3)+1=7."},
+{topic:"Differentiation",q:"What is the derivative of x³?",o:["x²","2x²","3x²","3x"],a:2,e:"By the power rule, d(x³)/dx=3x²."}]},
+{name:"Basic Physics",topics:["Mechanics","Heat","Electricity"],questions:[
+{topic:"Mechanics",q:"Newton's second law is commonly expressed as:",o:["F=ma","V=IR","P=VI","Q=mc"],a:0,e:"Net force equals mass multiplied by acceleration."},
+{topic:"Heat",q:"Which quantity is measured in degrees Celsius in everyday laboratory work?",o:["Temperature","Mass","Density","Pressure"],a:0,e:"Temperature is commonly expressed in degrees Celsius."},
+{topic:"Electricity",q:"The SI unit of electric current is:",o:["Volt","Ohm","Ampere","Watt"],a:2,e:"Electric current is measured in amperes."}]},
+{name:"Introductory Nutrition",topics:["Nutrients","Energy","Balanced Diet"],questions:[
+{topic:"Nutrients",q:"Which nutrient is strongly associated with tissue growth and repair?",o:["Protein","Water only","Fiber only","Minerals only"],a:0,e:"Proteins supply amino acids needed for growth and repair."},
+{topic:"Energy",q:"Which macronutrients can provide dietary energy?",o:["Carbohydrates, fats and proteins","Water only","Vitamins only","Minerals only"],a:0,e:"Carbohydrates, fats and proteins can provide dietary energy."},
+{topic:"Balanced Diet",q:"A balanced diet is one that:",o:["Contains one food group","Provides needed nutrients in appropriate amounts","Contains no water","Always excludes fats"],a:1,e:"A balanced diet provides needed nutrients and energy in suitable proportions."}]}
+];
+const state={practice:{list:[],index:0,score:0},mock:{list:[],index:0,score:0},stats:{attempts:0,correct:0,mocks:0,best:0}};
+const $=id=>document.getElementById(id);
+function escapeHtml(s){return String(s).replace(/[&<>"']/g,m=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#039;"}[m]));}
+function showPage(id){document.querySelectorAll(".page").forEach(p=>p.classList.remove("active"));$(id).classList.add("active");window.scrollTo({top:0,behavior:"smooth"});}
+function saveStats(){localStorage.setItem("fth_stats",JSON.stringify(state.stats));updateStats();}
+function loadStats(){try{const x=JSON.parse(localStorage.getItem("fth_stats"));if(x)Object.assign(state.stats,x)}catch(e){}updateStats();}
+function updateStats(){const s=state.stats,avg=s.attempts?Math.round(s.correct/s.attempts*100):0;
+$("homeAvg").textContent=avg+"%";$("homeQs").textContent=s.attempts;$("homeMocks").textContent=s.mocks;
+$("progressAvg").textContent=avg+"%";$("progressQs").textContent=s.attempts;$("progressMocks").textContent=s.mocks;$("progressBest").textContent=s.best+"%";
+$("recommendation").textContent=s.attempts===0?"Complete your first practice session to receive a recommendation.":avg>=80?"Great work. Try harder questions and mixed mocks.":"Review missed explanations and repeat weak topics.";}
+function updateTopics(){const c=courses[Number($("practiceCourse").value)||0];$("practiceTopic").innerHTML=c.topics.map(t=>"<option>"+escapeHtml(t)+"</option>").join("");}
+function populate(){const cards=courses.map(c=>"<div class='card'><h3>"+escapeHtml(c.name)+"</h3><div>"+c.topics.map(t=>"<span class='tag'>"+escapeHtml(t)+"</span>").join("")+"</div><p class='muted'>"+c.questions.length+" sample questions</p></div>").join("");$("courseGrid").innerHTML=cards;
+const opts=courses.map((c,i)=>"<option value='"+i+"'>"+escapeHtml(c.name)+"</option>").join("");$("practiceCourse").innerHTML=opts;$("mockCourse").innerHTML=opts;updateTopics();
+$("adminQuestions").textContent=courses.reduce((n,c)=>n+c.questions.length,0);$("adminCourses").textContent=courses.length;}
+function startSession(type,list){state[type].list=list.slice();state[type].index=0;state[type].score=0;const box=$(type==="practice"?"practiceBox":"mockBox");box.classList.remove("hidden");renderQuestion(type);}
+function renderQuestion(type){const s=state[type],box=$(type==="practice"?"practiceBox":"mockBox");
+if(s.index>=s.list.length){const pct=Math.round(s.score/s.list.length*100);if(type==="mock")state.stats.mocks++;state.stats.best=Math.max(state.stats.best,pct);saveStats();box.innerHTML="<h3>Result 🎉</h3><div class='feedback good'><b>"+s.score+"/"+s.list.length+"</b> — "+pct+"%</div><p>"+(pct>=80?"Excellent performance.":"Review the explanations and try again.")+"</p><button class='primary' data-go='progress'>View Progress</button>";wireNavigation();return;}
+const q=s.list[s.index];box.innerHTML="<div class='small'>Question "+(s.index+1)+" of "+s.list.length+" • "+escapeHtml(q.topic)+"</div><div class='question'>"+escapeHtml(q.q)+"</div>"+q.o.map((o,i)=>"<label class='option'><input type='radio' name='"+type+"Answer' value='"+i+"'> "+escapeHtml(o)+"</label>").join("")+"<button class='primary' data-submit='"+type+"'>Submit Answer</button>";box.querySelector("[data-submit='"+type+"']").onclick=()=>submit(type);}
+function submit(type){const chosen=document.querySelector("input[name='"+type+"Answer']:checked");if(!chosen){alert("Please select an answer first.");return;}const s=state[type],q=s.list[s.index],ok=Number(chosen.value)===q.a;state.stats.attempts++;if(ok){s.score++;state.stats.correct++;}saveStats();const box=$(type==="practice"?"practiceBox":"mockBox");box.innerHTML+="<div class='feedback "+(ok?"good":"bad")+"'><b>"+(ok?"Correct!":"Not quite.")+"</b> "+escapeHtml(q.e)+"</div><button class='secondary' id='nextQuestion'>"+(s.index+1===s.list.length?"See Result":"Next Question")+"</button>";$("nextQuestion").onclick=()=>{s.index++;renderQuestion(type);};}
+function askTutor(){const input=$("tutorInput"),q=input.value.trim();if(!q)return;const chat=$("chat");chat.insertAdjacentHTML("beforeend","<div class='msg user'>"+escapeHtml(q)+"</div>");
+let a="In the full version, this tutor will connect to an AI model and an approved Food Technology knowledge base. This prototype demonstrates the interface.";
+if(/water activity/i.test(q))a="Water activity (aw) describes how available water is in a food for microbial growth and chemical or biochemical reactions.";
+else if(/protein|nutrition/i.test(q))a="Proteins are polymers of amino acids. They supply amino acids needed for growth, maintenance and tissue repair.";
+else if(/blanch/i.test(q))a="Blanching is a short heat treatment commonly used before freezing some vegetables. A key purpose is enzyme inactivation.";
+else if(/newton|force/i.test(q))a="Newton's second law is F = ma. A 20 N net force on a 5 kg object gives 4 m/s² acceleration.";
+else if(/differentiat/i.test(q))a="For y=x³, the derivative is 3x² using the power rule.";
+chat.insertAdjacentHTML("beforeend","<div class='msg bot'>"+escapeHtml(a)+"</div>");input.value="";chat.scrollTop=chat.scrollHeight;}
+function wireNavigation(){document.querySelectorAll("[data-page]").forEach(b=>b.onclick=()=>showPage(b.dataset.page));document.querySelectorAll("[data-go]").forEach(b=>b.onclick=()=>showPage(b.dataset.go));}
+document.querySelectorAll("[data-page]").forEach(b=>b.onclick=()=>showPage(b.dataset.page));
+document.querySelectorAll("[data-go]").forEach(b=>b.onclick=()=>showPage(b.dataset.go));
+$("practiceCourse").addEventListener("change",updateTopics);
+$("startPractice").onclick=()=>{const c=courses[Number($("practiceCourse").value)],t=$("practiceTopic").value;const list=c.questions.filter(q=>q.topic===t);startSession("practice",list.length?list:c.questions);};
+$("startMock").onclick=()=>{const c=courses[Number($("mockCourse").value)],n=Number($("mockCount").value),list=[];for(let i=0;i<n;i++)list.push(c.questions[i%c.questions.length]);startSession("mock",list);};
+$("askTutor").onclick=askTutor;$("tutorInput").addEventListener("keydown",e=>{if(e.key==="Enter")askTutor();});
+$("addQuestion").onclick=()=>alert("Prototype action: production version will open a secure question-bank editor.");
+$("announce").onclick=()=>alert("Prototype action: production version will let authorized administrators publish announcements.");
+$("manageCourses").onclick=()=>showPage("courses");
+populate();loadStats();
+</script>
+</body>
+</html>
