@@ -49,7 +49,7 @@ input,textarea,select{width:100%;padding:11px;border:1px solid var(--border);bor
 <section id="progress" class="hidden"><div class="card"><h2>Progress</h2><div id="stats"></div></div></section>
 </main>
 <script>
-const API = localStorage.getItem("FTH_API") || "http://127.0.0.1:8000";
+const API = "https://food-technology-academic-hub-1-0-1.onrender.com";
 let data=null, practiceQuestions=[], pIndex=0, mockQuestions=[], mIndex=0, mockScore=0;
 const progress=JSON.parse(localStorage.getItem("fth_progress")||'{"answered":0,"correct":0}');
 
