@@ -1030,7 +1030,7 @@ async function startApp() {
 
 Object.assign(window, {
   logout, go, authMode, login, register,
-  startPractice, beginSelectedPractice, checkPracticeAnswer,
+  startPractice, checkPracticeAnswer,
   nextPracticeQuestion, generateMock, selectMockAnswer, moveMock,
   submitMock, askTutor,
   studentsPanel, searchStudents, studentDetail,
