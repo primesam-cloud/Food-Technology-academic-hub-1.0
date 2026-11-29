@@ -1,4 +1,4 @@
-const API=localStorage.getItem('FTH_API')||'https://food-technology-academic-hub-1-0-1.onrender.com';
+const API=localStorage.getItem('FTH_API')||'https://food-technology-academic-hub-1-0-2.onrender.com';
 let state={user:null,courses:[],announcements:[],resources:[],page:'home',practice:[],mock:null,progress:null};
 const token=()=>localStorage.getItem('FTH_TOKEN');
 async function api(path,opt={}){opt.headers={...(opt.headers||{}),...(token()?{Authorization:'Bearer '+token()}: {})};if(opt.body&&!(opt.body instanceof FormData)){opt.headers['Content-Type']='application/json';opt.body=JSON.stringify(opt.body)}const r=await fetch(API+path,opt);if(!r.ok){let e={};try{e=await r.json()}catch{}throw Error(e.detail||'Request failed')}return r.status===204?null:r.json()}
