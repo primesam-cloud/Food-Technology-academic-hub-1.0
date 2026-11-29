@@ -19,10 +19,12 @@ const state = {
   practiceIndex: 0,
   practiceScore: 0,
   mock: null,
+  mockQuestions: [],
   mockIndex: 0,
-  mockAnswers: [],
+  mockAnswers: {},
   mockTimer: null,
-  mockSeconds: 0
+  mockSeconds: 0,
+  mockStartedAt: null
 };
 
 function token() {
@@ -54,8 +56,10 @@ async function api(path, options = {}) {
   if (!response.ok) {
     let message = 'Request failed.';
     if (data && typeof data === 'object') {
-      message = data.detail || data.message || data.error || data.msg || message;
-      if (typeof message === 'object') {
+      message = data.detail ?? data.message ?? data.error ?? data.msg ?? message;
+      if (Array.isArray(message)) {
+        message = message.map(x => typeof x === 'object' ? (x.msg || x.message || JSON.stringify(x)) : x).join('; ');
+      } else if (typeof message === 'object') {
         message = message.message || message.msg || JSON.stringify(message);
       }
     } else if (typeof data === 'string' && data.trim()) {
@@ -398,12 +402,19 @@ function mockPage(main) {
           <option value="">All courses</option>
           ${state.courses.map(c=>`<option value="${c.id}">${esc(c.code)} — ${esc(c.title)}</option>`).join('')}
         </select>
-        <input id="mockCount" type="number" min="1" max="100" value="20" required>
-        <input id="mockMinutes" type="number" min="1" max="180" value="60" required>
+        <label>Number of Questions<input id="mockCount" type="number" min="1" max="100" value="20" required><span class="hint">Choose how many questions you want.</span></label>
+        <label>Time Limit (minutes)<input id="mockMinutes" type="number" min="1" max="180" value="60" required><span class="hint">Maximum time allowed for the mock.</span></label>
+        <div id="mockSummary" class="muted">20 Questions • 60 Minutes</div>
         <button class="btn primary">Generate Mock</button>
       </form>
       <div id="mockArea"></div>
     </div>`;
+  ['mockCount','mockMinutes'].forEach(id => $(id)?.addEventListener('input', updateMockSummary));
+}
+
+function updateMockSummary(){
+  const c=Number($('mockCount')?.value)||0, m=Number($('mockMinutes')?.value)||0;
+  if($('mockSummary')) $('mockSummary').textContent=`${c} Question${c===1?'':'s'} • ${m} Minute${m===1?'':'s'}`;
 }
 
 async function generateMock(e) {
@@ -414,14 +425,18 @@ async function generateMock(e) {
     const body = {
       course_id: $('mockCourse').value ? Number($('mockCourse').value) : null,
       count: Number($('mockCount').value),
-      minutes: Number($('mockMinutes').value)
+      duration_minutes: Number($('mockMinutes').value)
     };
+    if (!Number.isInteger(body.count) || body.count < 1 || body.count > 100) throw new Error('Number of questions must be between 1 and 100.');
+    if (!Number.isInteger(body.duration_minutes) || body.duration_minutes < 1 || body.duration_minutes > 180) throw new Error('Time limit must be between 1 and 180 minutes.');
     const data = await api('/api/mock/generate', {method:'POST', body});
     state.mock = data;
-    state.mockQuestions = data?.questions || [];
+    state.mockQuestions = Array.isArray(data?.questions) ? data.questions : [];
     state.mockIndex = 0;
-    state.mockAnswers = Array(state.mockQuestions.length).fill(null);
-    state.mockSeconds = Number(data?.minutes || body.minutes) * 60;
+    state.mockAnswers = {};
+    state.mockSeconds = Number(data?.duration_minutes ?? data?.minutes ?? body.duration_minutes) * 60;
+    state.mockStartedAt = Date.now();
+    if (!state.mockQuestions.length) throw new Error('The server returned no questions for this mock.');
     renderMock();
     startMockTimer();
   } catch (err) {
@@ -460,6 +475,7 @@ function renderMock() {
   const i = state.mockIndex;
   const q = qs[i];
   const opts = [q.option_a,q.option_b,q.option_c,q.option_d];
+  const selected = state.mockAnswers[String(q.id)];
 
   area.innerHTML = `
     <div class="card">
@@ -470,7 +486,7 @@ function renderMock() {
       <h3>${esc(q.question)}</h3>
       <div class="form">
         ${opts.map((o,n)=>`
-          <button class="btn ${state.mockAnswers[i] === n ? 'primary' : ''}" onclick="selectMockAnswer(${n})">
+          <button class="btn ${selected === n ? 'primary' : ''}" onclick="selectMockAnswer(${n})">
             ${String.fromCharCode(65+n)}. ${esc(o)}
           </button>`).join('')}
       </div>
@@ -484,7 +500,9 @@ function renderMock() {
 }
 
 function selectMockAnswer(n) {
-  state.mockAnswers[state.mockIndex] = n;
+  const q = state.mockQuestions[state.mockIndex];
+  if (!q?.id) return notify('This question has no valid ID.');
+  state.mockAnswers[String(q.id)] = n;
   renderMock();
 }
 
@@ -496,25 +514,31 @@ function moveMock(delta) {
 }
 
 async function submitMock(auto = false) {
+  if (!state.mockQuestions.length) return;
+  if (!auto && !confirm('Submit your mock now?')) return;
   stopMockTimer();
   try {
-    const data = await api('/api/mock/submit', {
+    const duration = state.mockStartedAt ? Math.max(0, Math.round((Date.now() - state.mockStartedAt) / 1000)) : 0;
+    const courseId = $('mockCourse')?.value ? Number($('mockCourse').value) : (state.mock?.course_id ?? null);
+    const d = await api('/api/mock/submit', {
       method:'POST',
-      body:{
-        mock_id: state.mock?.id ?? state.mock?.mock_id ?? null,
-        answers: state.mockAnswers
-      }
+      body:{answers: state.mockAnswers, duration_seconds: duration, course_id: courseId}
     });
+    const result = d?.result || d || {};
+    const score = result.score ?? d?.score ?? 0;
+    const pct = result.percentage ?? d?.percentage;
     const area = $('mockArea');
     if (area) area.innerHTML = `
-      <div class="card">
-        <h2>Mock Submitted ${auto ? '⏰' : '✅'}</h2>
-        <p>Score: <b>${esc(data?.score ?? data?.result?.score ?? 'Submitted')}</b></p>
-        ${data?.percentage != null ? `<p>Percentage: <b>${esc(data.percentage)}%</b></p>` : ''}
-        <button class="btn primary" onclick="go('mock')">New Mock</button>
+      <div class="card result">
+        <h2>Mock Completed ${auto ? '⏰' : '✅'}</h2>
+        <h3>Score: ${esc(score)}</h3>
+        ${pct !== undefined ? `<p>Percentage: ${esc(pct)}%</p>` : ''}
+        <p>${auto ? 'The time limit was reached.' : 'Your answers have been submitted successfully.'}</p>
+        <button class="btn primary" onclick="go('mock')">Take Another Mock</button>
       </div>`;
+    notify('Mock submitted successfully.', true);
   } catch (err) {
-    notify(err.message);
+    notify('Mock submission failed: ' + err.message);
   }
 }
 
@@ -582,7 +606,7 @@ async function askTutor(e) {
   const box = $('tutorAnswer');
   box.innerHTML = '<div class="card">Thinking…</div>';
   try {
-    const data = await api('/api/tutor', {method:'POST',body:{question:$('tutorQuestion').value.trim()}});
+    const data = await api('/api/tutor', {method:'POST',body:{message:$('tutorQuestion').value.trim()}});
     box.innerHTML = `<div class="card"><h3>Answer</h3><p>${esc(data?.answer || data?.response || data?.message || JSON.stringify(data))}</p></div>`;
   } catch (err) {
     box.innerHTML = `<div class="card bad">${esc(err.message)}</div>`;
