@@ -355,9 +355,20 @@ def delete_topic(tid:int,db:Session=Depends(db),u:User=Depends(admin_only)):
 @app.post("/api/admin/questions")
 def add_question(x:QuestionIn,db:Session=Depends(db),u:User=Depends(admin_only)):
     if not 0<=x.correct_answer<=3: raise HTTPException(400,"correct_answer must be 0, 1, 2 or 3")
-    if not db.get(Course,x.course_id) or not db.get(Topic,x.topic_id): raise HTTPException(404,"Course/topic not found")
+    course=db.get(Course,x.course_id)
+topic=db.get(Topic,x.topic_id)
+if not course or not topic: raise HTTPException(404,"Course/topic not found")
+if topic.course_id!=x.course_id: raise HTTPException(400,"Topic does not belong to the selected course")
     q=Question(**x.model_dump()); db.add(q); db.commit(); db.refresh(q); return qdict(q,True)
-
+@app.put("/api/admin/questions/{qid}")
+def edit_question(qid:int,x:QuestionIn,db:Session=Depends(db),u:User=Depends(admin_only)):
+    q=db.get(Question,qid)
+    if not q: raise HTTPException(404,"Question not found")
+    if not 0<=x.correct_answer<=3: raise HTTPException(400,"correct_answer must be 0, 1, 2 or 3")
+    topic=db.get(Topic,x.topic_id)
+    if not topic or topic.course_id!=x.course_id: raise HTTPException(400,"Topic does not belong to the selected course")
+    for k,v in x.model_dump().items(): setattr(q,k,v)
+    db.commit(); return {"ok":True}
 
 
 @app.delete("/api/admin/questions/{qid}")
