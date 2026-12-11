@@ -522,7 +522,7 @@ async function submitMock(auto = false) {
     const courseId = $('mockCourse')?.value ? Number($('mockCourse').value) : (state.mock?.course_id ?? null);
     const d = await api('/api/mock/submit', {
       method:'POST',
-      body:{answers: state.mockAnswers, duration_seconds: duration, course_id: courseId}
+      body:{answers: Object.fromEntries(state.mockQuestions.filter(q=>q?.id).map(q=>[String(q.id), state.mockAnswers[String(q.id)] ?? -1])), duration_seconds: duration, course_id: courseId}
     });
     const result = d?.result || d || {};
     const score = result.score ?? d?.score ?? 0;
