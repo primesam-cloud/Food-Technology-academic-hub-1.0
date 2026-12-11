@@ -242,7 +242,7 @@ def practice(course_id:Optional[int]=None,topic_id:Optional[int]=None,difficulty
     if course_id:q=q.filter(Question.course_id==course_id)
     if topic_id:q=q.filter(Question.topic_id==topic_id)
     if difficulty:q=q.filter(Question.difficulty==difficulty)
-    rows=q.all(); random.shuffle(rows); return {"questions":[qdict(x) for x in rows[:max(1,min(limit,50))]]}
+    rows=q.all(); random.shuffle(rows); return {"questions":[qdict(x, True) for x in rows[:max(1,min(limit,50))]]}
 
 @app.post("/api/mock/generate")
 def mock_generate(x:MockIn,db:Session=Depends(db),u:User=Depends(auth_user)):
