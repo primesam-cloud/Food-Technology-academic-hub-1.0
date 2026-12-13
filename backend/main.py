@@ -1,4 +1,4 @@
-import os, csv, io, random, secrets
+import os, csv, io, random, secrets, json
 from datetime import datetime, timedelta, timezone
 from typing import Optional
 
@@ -152,6 +152,20 @@ class StudyMaterial(Base):
     extracted_text: Mapped[str] = mapped_column(Text, default="")
     created_at: Mapped[datetime] = mapped_column(DateTime, default=lambda: datetime.now(timezone.utc))
 
+class CourseMaterial(Base):
+    __tablename__ = "course_materials"
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    course_id: Mapped[int] = mapped_column(ForeignKey("courses.id", ondelete="CASCADE"), index=True)
+    uploaded_by: Mapped[int] = mapped_column(ForeignKey("users.id", ondelete="SET NULL"), nullable=True)
+    topic_id: Mapped[Optional[int]] = mapped_column(ForeignKey("topics.id", ondelete="SET NULL"), nullable=True, index=True)
+    filename: Mapped[str] = mapped_column(String(255))
+    content_type: Mapped[str] = mapped_column(String(120))
+    extracted_text: Mapped[str] = mapped_column(Text, default="")
+    key_points: Mapped[str] = mapped_column(Text, default="[]")
+    topic_sections: Mapped[str] = mapped_column(Text, default="[]")
+    ai_status: Mapped[str] = mapped_column(String(30), default="pending")
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=lambda: datetime.now(timezone.utc))
+
 Base.metadata.create_all(engine)
 pwd = CryptContext(schemes=["bcrypt"], deprecated="auto")
 JWT_SECRET = os.getenv("JWT_SECRET", secrets.token_urlsafe(32))
@@ -194,37 +208,8 @@ def qdict(q: Question, include_answer=False):
     return d
 
 def seed(db: Session):
-    if db.query(Course).count()==0:
-        samples=[
-          ("FST101","Introduction to Food Science","Foundations of food science, composition, processing and quality."),
-          ("CHM101","General Chemistry","Atomic structure, bonding, acids, bases and basic chemistry."),
-          ("BIO101","Basic Biology","Cells, microorganisms, genetics and biological foundations."),
-          ("MTH101","Mathematics for Food Technology","Algebra, functions, differentiation and quantitative skills."),
-          ("PHY101","Basic Physics","Mechanics, heat, electricity and physical principles."),
-          ("NUT101","Introductory Nutrition","Nutrients, energy, balanced diets and human nutrition."),
-        ]
-        for code,title,desc in samples:
-            c=Course(code=code,title=title,description=desc); db.add(c); db.flush()
-            topics={
-              "FST101":["Food Components","Water in Foods","Food Processing Basics"],
-              "CHM101":["Atomic Structure","Chemical Bonding","Acids and Bases"],
-              "BIO101":["Cell Biology","Microorganisms","Genetics"],
-              "MTH101":["Algebra","Functions","Differentiation"],
-              "PHY101":["Mechanics","Heat","Electricity"],
-              "NUT101":["Nutrients","Energy","Balanced Diet"],
-            }[code]
-            for t in topics: db.add(Topic(course_id=c.id,title=t))
-        db.commit()
-    if db.query(Question).count()==0:
-        topic=db.query(Topic).first(); course=db.get(Course,topic.course_id)
-        samples=[
-          ("Which nutrient is primarily responsible for tissue growth and repair?",["Protein","Water","Mineral salts","Dietary fibre"],0,"Protein supplies amino acids needed for growth and tissue repair.","easy"),
-          ("Water activity is most closely related to the availability of water for chemical and microbial processes.",["True","False","Only in frozen foods","Only in oils"],0,"Water activity describes the availability of water in a food system.","easy"),
-          ("Which process is commonly used to reduce microbial load in milk without severe quality damage?",["Pasteurization","Caramelization","Fermentation only","Dry ashing"],0,"Pasteurization uses controlled heat to reduce pathogens and spoilage organisms.","medium"),
-        ]
-        for text,opts,ans,exp,diff in samples:
-            db.add(Question(course_id=course.id,topic_id=topic.id,question=text,option_a=opts[0],option_b=opts[1],option_c=opts[2],option_d=opts[3],correct_answer=ans,explanation=exp,difficulty=diff))
-        db.commit()
+    # Deliberately do not create sample courses, topics or questions.
+    # Administrators build the departmental catalogue themselves.
     if not db.query(User).filter(User.role=="admin").first():
         email=os.getenv("ADMIN_EMAIL","admin@foodtech.local"); password=os.getenv("ADMIN_PASSWORD","ChangeMe123!")
         db.add(User(name="Platform Administrator",email=email.lower(),password_hash=pwd.hash(password),role="admin")); db.commit()
@@ -240,7 +225,7 @@ class QuestionIn(BaseModel):
     course_id:int; topic_id:int; question:str; option_a:str; option_b:str; option_c:str; option_d:str; correct_answer:int; explanation:str=""; difficulty:str="medium"
 class MockIn(BaseModel): course_id:Optional[int]=None; topic_id:Optional[int]=None; difficulty:Optional[str]=None; count:int=10; duration_minutes:int=20
 class SubmitIn(BaseModel): answers:dict[str,int]; duration_seconds:int=0; course_id:Optional[int]=None
-class TutorIn(BaseModel): message:str
+class TutorIn(BaseModel): message:str; history:list[dict]=[]; course_id:Optional[int]=None; topic_id:Optional[int]=None
 class AnnouncementIn(BaseModel): title:str; body:str
 class ResourceIn(BaseModel): title:str; url:str; description:str=""
 
@@ -323,26 +308,79 @@ def leaderboard(db:Session=Depends(db)):
 
 @app.post("/api/tutor")
 def tutor(x:TutorIn,db:Session=Depends(db),u:User=Depends(auth_user)):
-    text=x.message.strip(); words=[w.lower() for w in text.split() if len(w)>2]
-    qs=db.query(Question).filter(Question.is_active==True).all(); ranked=[]
-    for q in qs:
+    question=x.message.strip()
+    if not question: raise HTTPException(400,"Enter a question for the tutor")
+    if len(question)>12000: raise HTTPException(413,"Tutor question is too long")
+    # Retrieve course/topic materials when the student has selected a learning context.
+    material_query=db.query(CourseMaterial)
+    if x.course_id: material_query=material_query.filter(CourseMaterial.course_id==x.course_id)
+    if x.topic_id: material_query=material_query.filter((CourseMaterial.topic_id==x.topic_id)|(CourseMaterial.topic_id.is_(None)))
+    materials=material_query.order_by(CourseMaterial.created_at.desc()).limit(8).all()
+    selected_topic=db.get(Topic,x.topic_id) if x.topic_id else None
+    context=[]
+    for m in materials:
+        try: sections=json.loads(m.topic_sections or "[]")
+        except Exception: sections=[]
+        if selected_topic:
+            sections=[section for section in sections if isinstance(section,dict) and str(section.get("topic_title","")).strip().casefold()==selected_topic.title.strip().casefold()]
+            if not sections and m.topic_id is None:
+                continue
+        context.append(f"SOURCE: {m.filename}\nEXTRACTED TEXT: {(m.extracted_text or '')[:14000]}\nTOPIC STUDY GUIDE: {json.dumps(sections,ensure_ascii=False)[:9000]}")
+    # Also retrieve relevant question-bank explanations as secondary course context.
+    words=[w.lower() for w in question.split() if len(w)>3]
+    ranked=[]
+    for q in db.query(Question).filter(Question.is_active==True).all():
         hay=(q.question+" "+q.explanation).lower(); score=sum(1 for w in words if w in hay)
         if score: ranked.append((score,q))
-    ranked.sort(key=lambda z:z[0],reverse=True); refs=ranked[:3]
-    context="\n".join(f"Q: {q.question}\nExplanation: {q.explanation}" for _,q in refs)
+    ranked.sort(key=lambda z:z[0],reverse=True)
+    if ranked:
+        context.append("QUESTION BANK REFERENCES:\n"+"\n".join(f"{q.question}\nExplanation: {q.explanation}" for _,q in ranked[:4]))
     key=os.getenv("OPENAI_API_KEY")
-    if key and OpenAI:
-        try:
-            client=OpenAI(api_key=key); model=os.getenv("OPENAI_MODEL","gpt-5-mini")
-            prompt=f"You are the FoodTech Academic Hub tutor. Answer clearly for a 100-level Food Technology student. Prefer the platform knowledge below when relevant.\n\nPlatform knowledge:\n{context}\n\nStudent: {text}"
-            r=client.responses.create(model=model,input=prompt)
-            return {"answer":r.output_text,"grounded":bool(context)}
-        except Exception:
-            pass
-    if refs: return {"answer":"Here is the most relevant explanation from the academic hub:\n\n"+refs[0][1].explanation,"grounded":True}
-    return {"answer":"I can help with Food Technology, science, mathematics and study strategy. For the best answer, add relevant course questions to the hub or connect an OpenAI API key for broader AI tutoring.","grounded":False}
+    if not key or not OpenAI:
+        raise HTTPException(503,"The AI tutor is not configured yet. Add a valid OPENAI_API_KEY to the Render environment, then redeploy the backend.")
+    try:
+        client=OpenAI(api_key=key)
+        model=os.getenv("OPENAI_MODEL","gpt-5-mini")
+        history=[]
+        for item in (x.history or [])[-12:]:
+            role="assistant" if item.get("role")=="assistant" else "user"
+            content=str(item.get("text", ""))[:5000]
+            if content: history.append({"role":role,"content":content})
+        instructions=(
+          "You are the FoodTech Academic Hub's expert, broadly capable academic tutor. "
+          "You can teach and reason across any academic or practical field, not only Food Technology: "
+          "mathematics, engineering, physical and life sciences, computing, humanities, business, "
+          "languages, research methods and general knowledge. Adapt to the student's level and stated goal. "
+          "Be intellectually rigorous, accurate, clear and patient. Explain mechanisms and reasoning, define "
+          "technical terms, show equations and units where relevant, work through examples step by step, "
+          "and distinguish established facts from uncertainty. For calculations, show assumptions and check units. "
+          "For current, jurisdiction-specific or high-stakes matters, state limitations and do not invent facts. "
+          "When course materials are supplied, treat them as the primary source for questions about those materials; "
+          "preserve their terminology and clearly distinguish source-based content from broader knowledge. "
+          "Never pretend to have read material that is not in the supplied context. Ask one focused clarification only when essential. "
+          "Do not simply give answers to homework when guided teaching would better support learning; explain the method."
+        )
+        material_context="\n\nUPLOADED COURSE MATERIAL CONTEXT (use when relevant; identify it as source material):\n"+"\n\n".join(context) if context else "\nNo uploaded course material was selected or matched. Answer from your general knowledge and say when uncertain."
+        input_messages=history+[ {"role":"user","content":question+material_context} ]
+        response=client.responses.create(model=model,instructions=instructions,input=input_messages)
+        answer=getattr(response,"output_text","") or "I could not generate a response. Please try again."
+        return {"answer":answer,"grounded":bool(context),"model":model,"material_sources":[m.filename for m in materials]}
+    except HTTPException: raise
+    except Exception as e:
+        raise HTTPException(502,"The AI tutor could not complete this response. Check the OpenAI model/API configuration and try again.")
 
 # Admin CRUD / oversight
+@app.delete("/api/admin/catalogue")
+def clear_catalogue(db:Session=Depends(db),u:User=Depends(admin_only)):
+    # Explicit reset: removes all courses and their topics/questions/course materials.
+    # Historical attempts remain, with their course references set to NULL.
+    db.query(CourseMaterial).delete(synchronize_session=False)
+    db.query(Question).delete(synchronize_session=False)
+    db.query(Topic).delete(synchronize_session=False)
+    db.query(Course).delete(synchronize_session=False)
+    db.commit()
+    return {"ok":True,"message":"All courses, topics, questions and shared course materials were removed."}
+
 @app.get("/api/admin/stats")
 def admin_stats(db:Session=Depends(db),u:User=Depends(admin_only)):
     students=db.query(User).filter(User.role=="student").count(); courses=db.query(Course).count(); topics=db.query(Topic).count(); questions=db.query(Question).count(); attempts=db.query(Attempt).count()
@@ -573,6 +611,110 @@ def achievements(db:Session=Depends(db),u:User=Depends(auth_user)):
     while day in days: streak+=1; day=day-timedelta(days=1)
     badges=[{"id":"first_session","title":"First Steps","unlocked":len(ats)>=1},{"id":"five_sessions","title":"Consistent Learner","unlocked":len(ats)>=5},{"id":"high_score","title":"High Achiever","unlocked":any(a.percentage>=80 for a in ats)},{"id":"streak3","title":"Three-Day Streak","unlocked":streak>=3},{"id":"xp500","title":"500 XP","unlocked":xp>=500}]
     return {"xp":xp,"streak":streak,"badges":badges,"unlocked":sum(b["unlocked"] for b in badges)}
+
+def extract_uploaded_document(filename:str,data:bytes)->str:
+    name=(filename or "").lower()
+    if name.endswith(".pdf"):
+        from pypdf import PdfReader
+        return "\n".join(page.extract_text() or "" for page in PdfReader(io.BytesIO(data)).pages)
+    if name.endswith(".docx"):
+        from docx import Document
+        return "\n".join(p.text for p in Document(io.BytesIO(data)).paragraphs)
+    if name.endswith(".pptx"):
+        from pptx import Presentation
+        prs=Presentation(io.BytesIO(data))
+        return "\n".join(sh.text for slide in prs.slides for sh in slide.shapes if hasattr(sh,"text"))
+    raise HTTPException(400,"Only PDF, DOCX and PPTX files are supported")
+
+def build_material_guide(text_content:str, course:Course, topics:list[Topic]):
+    key=os.getenv("OPENAI_API_KEY")
+    if not key or not OpenAI:
+        return [], [], "ai_not_configured"
+    topic_names=[t.title for t in topics]
+    prompt=(
+      "Analyse the supplied academic course document. Extract accurate, useful learning content for students. "
+      "Do not add facts that are not supported by the document. Return valid JSON only with this schema: "
+      "{\"overview\":\"...\",\"key_points\":[\"...\"],\"topics\":[{" 
+      "\"topic_title\":\"...\",\"key_points\":[\"...\"],\"explanation\":\"...\","
+      "\"important_terms\":[\"...\"],\"review_questions\":[\"...\"]}]} . "
+      "Organise the content into distinct teachable topics/subtopics in the order found. "
+      "If the supplied course topics match, use their exact titles; otherwise create clear topic titles. "
+      "Do not force unrelated material into the supplied topic list. Include equations, definitions, processes, "
+      "examples and cautions only where present in the source. Course: "+course.code+" — "+course.title+
+      ". Existing course topics: "+json.dumps(topic_names,ensure_ascii=False)+"\n\nDOCUMENT TEXT:\n"+text_content[:100000]
+    )
+    try:
+        client=OpenAI(api_key=key)
+        response=client.responses.create(model=os.getenv("OPENAI_MODEL","gpt-5-mini"),input=prompt)
+        raw=(getattr(response,"output_text","") or "").strip()
+        if raw.startswith("```"):
+            raw=raw.strip("`"); raw=raw[raw.find("\n")+1:] if "\n" in raw else raw
+        data=json.loads(raw)
+        return data.get("key_points",[]),data.get("topics",[]),"ready"
+    except Exception:
+        return [], [], "extraction_only"
+
+@app.post("/api/admin/course-materials/upload")
+def upload_course_material(file:UploadFile=File(...),course_id:int=Query(...),topic_id:Optional[int]=None,db:Session=Depends(db),u:User=Depends(admin_only)):
+    data=file.file.read()
+    if len(data)>20*1024*1024: raise HTTPException(413,"Maximum upload size is 20 MB")
+    course=db.get(Course,course_id)
+    if not course: raise HTTPException(404,"Course not found")
+    if topic_id:
+        topic=db.get(Topic,topic_id)
+        if not topic or topic.course_id!=course_id: raise HTTPException(400,"Selected topic does not belong to this course")
+    try: extracted=extract_uploaded_document(file.filename or "",data)
+    except ImportError: raise HTTPException(500,"Document extraction dependency is missing")
+    if not extracted.strip(): raise HTTPException(422,"No readable text was extracted. The file may be scanned; OCR is not enabled yet.")
+    topics=db.query(Topic).filter(Topic.course_id==course_id).all()
+    if topic_id:
+        topics=[db.get(Topic,topic_id)]
+    key_points,sections,status=build_material_guide(extracted,course,topics)
+    if topic_id and sections:
+        selected=db.get(Topic,topic_id)
+        sections=[dict(section,topic_title=selected.title) if isinstance(section,dict) else section for section in sections]
+    elif status=="ready":
+        # Turn AI-detected sections into real course topics so students can browse them individually.
+        existing={t.title.strip().casefold() for t in topics}
+        for section in sections:
+            if not isinstance(section,dict): continue
+            title=str(section.get("topic_title") or "").strip()
+            if title and title.casefold() not in existing:
+                db.add(Topic(course_id=course_id,title=title,description="Topic organised from uploaded course material."))
+                existing.add(title.casefold())
+    row=CourseMaterial(course_id=course_id,uploaded_by=u.id,topic_id=topic_id,filename=file.filename or "course-material",content_type=file.content_type or "application/octet-stream",extracted_text=extracted[:500000],key_points=json.dumps(key_points,ensure_ascii=False),topic_sections=json.dumps(sections,ensure_ascii=False),ai_status=status)
+    db.add(row); db.commit(); db.refresh(row)
+    return {"id":row.id,"filename":row.filename,"characters_extracted":len(extracted),"ai_status":status,"key_points":key_points,"topic_sections":sections,"message":"Material uploaded and processed." if status=="ready" else "Text extracted. Configure OPENAI_API_KEY on Render to generate AI key points and topic guides."}
+
+@app.get("/api/course-materials")
+def list_course_materials(course_id:int,topic_id:Optional[int]=None,db:Session=Depends(db)):
+    q=db.query(CourseMaterial).filter(CourseMaterial.course_id==course_id)
+    if topic_id: q=q.filter((CourseMaterial.topic_id==topic_id)|(CourseMaterial.topic_id.is_(None)))
+    rows=q.order_by(CourseMaterial.created_at.desc()).all()
+    output=[]
+    for r in rows:
+        try: sections=json.loads(r.topic_sections or "[]")
+        except Exception: sections=[]
+        try: points=json.loads(r.key_points or "[]")
+        except Exception: points=[]
+        output.append({"id":r.id,"course_id":r.course_id,"topic_id":r.topic_id,"filename":r.filename,"key_points":points,"topic_sections":sections,"ai_status":r.ai_status,"created_at":r.created_at.isoformat()})
+    return output
+
+@app.get("/api/course-materials/{material_id}")
+def get_course_material(material_id:int,db:Session=Depends(db)):
+    row=db.get(CourseMaterial,material_id)
+    if not row: raise HTTPException(404,"Course material not found")
+    try: sections=json.loads(row.topic_sections or "[]")
+    except Exception: sections=[]
+    try: points=json.loads(row.key_points or "[]")
+    except Exception: points=[]
+    return {"id":row.id,"course_id":row.course_id,"topic_id":row.topic_id,"filename":row.filename,"text":row.extracted_text,"key_points":points,"topic_sections":sections,"ai_status":row.ai_status}
+
+@app.delete("/api/admin/course-materials/{material_id}")
+def delete_course_material(material_id:int,db:Session=Depends(db),u:User=Depends(admin_only)):
+    row=db.get(CourseMaterial,material_id)
+    if not row: raise HTTPException(404,"Course material not found")
+    db.delete(row); db.commit(); return {"ok":True}
 
 @app.post("/api/materials/upload")
 def upload_material(file:UploadFile=File(...),course_id:Optional[int]=None,db:Session=Depends(db),u:User=Depends(auth_user)):
