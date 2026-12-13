@@ -111,6 +111,48 @@ class Resource(Base):
     created_at: Mapped[datetime] = mapped_column(DateTime, default=lambda: datetime.now(timezone.utc))
 
 Base.metadata.create_all(engine)
+
+
+# V1.1 persistent student features. These are additive tables; existing records remain intact.
+class StudyTask(Base):
+    __tablename__ = "study_tasks"
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    user_id: Mapped[int] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"), index=True)
+    title: Mapped[str] = mapped_column(String(180))
+    due_date: Mapped[str] = mapped_column(String(20))
+    minutes: Mapped[int] = mapped_column(Integer, default=30)
+    done: Mapped[bool] = mapped_column(Boolean, default=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=lambda: datetime.now(timezone.utc))
+
+class Bookmark(Base):
+    __tablename__ = "bookmarks"
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    user_id: Mapped[int] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"), index=True)
+    resource_id: Mapped[Optional[int]] = mapped_column(ForeignKey("resources.id", ondelete="SET NULL"), nullable=True)
+    title: Mapped[str] = mapped_column(String(200))
+    url: Mapped[str] = mapped_column(Text)
+    description: Mapped[str] = mapped_column(Text, default="")
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=lambda: datetime.now(timezone.utc))
+
+class UserPreference(Base):
+    __tablename__ = "user_preferences"
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    user_id: Mapped[int] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"), unique=True, index=True)
+    theme: Mapped[str] = mapped_column(String(20), default="light")
+    compact: Mapped[bool] = mapped_column(Boolean, default=False)
+    updated_at: Mapped[datetime] = mapped_column(DateTime, default=lambda: datetime.now(timezone.utc))
+
+class StudyMaterial(Base):
+    __tablename__ = "study_materials"
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    user_id: Mapped[int] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"), index=True)
+    course_id: Mapped[Optional[int]] = mapped_column(ForeignKey("courses.id", ondelete="SET NULL"), nullable=True)
+    filename: Mapped[str] = mapped_column(String(255))
+    content_type: Mapped[str] = mapped_column(String(120))
+    extracted_text: Mapped[str] = mapped_column(Text, default="")
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=lambda: datetime.now(timezone.utc))
+
+Base.metadata.create_all(engine)
 pwd = CryptContext(schemes=["bcrypt"], deprecated="auto")
 JWT_SECRET = os.getenv("JWT_SECRET", secrets.token_urlsafe(32))
 JWT_ALG = "HS256"
@@ -354,22 +396,32 @@ def delete_topic(tid:int,db:Session=Depends(db),u:User=Depends(admin_only)):
 
 @app.post("/api/admin/questions")
 def add_question(x:QuestionIn,db:Session=Depends(db),u:User=Depends(admin_only)):
-    if not 0<=x.correct_answer<=3: raise HTTPException(400,"correct_answer must be 0, 1, 2 or 3")
+    if not 0 <= x.correct_answer <= 3:
+        raise HTTPException(400,"correct_answer must be 0, 1, 2 or 3")
     course=db.get(Course,x.course_id)
-topic=db.get(Topic,x.topic_id)
-if not course or not topic: raise HTTPException(404,"Course/topic not found")
     topic=db.get(Topic,x.topic_id)
-    if not course or not topic: raise HTTPException(404,"Course/topic not found")
-    if topic.course_id!=x.course_id: raise HTTPException(400,"Topic does not belong to the selected course")
+    if not course or not topic:
+        raise HTTPException(404,"Course/topic not found")
+    if topic.course_id != x.course_id:
+        raise HTTPException(400,"Topic does not belong to the selected course")
+    q=Question(**x.model_dump())
+    db.add(q); db.commit(); db.refresh(q)
+    return {"id":q.id,"ok":True}
+
+@app.put("/api/admin/questions/{qid}")
 def edit_question(qid:int,x:QuestionIn,db:Session=Depends(db),u:User=Depends(admin_only)):
     q=db.get(Question,qid)
-    if not q: raise HTTPException(404,"Question not found")
-    if not 0<=x.correct_answer<=3: raise HTTPException(400,"correct_answer must be 0, 1, 2 or 3")
+    if not q:
+        raise HTTPException(404,"Question not found")
+    if not 0 <= x.correct_answer <= 3:
+        raise HTTPException(400,"correct_answer must be 0, 1, 2 or 3")
     topic=db.get(Topic,x.topic_id)
-    if not topic or topic.course_id!=x.course_id: raise HTTPException(400,"Topic does not belong to the selected course")
-    for k,v in x.model_dump().items(): setattr(q,k,v)
-    db.commit(); return {"ok":True}
-
+    if not topic or topic.course_id != x.course_id:
+        raise HTTPException(400,"Topic does not belong to the selected course")
+    for k,v in x.model_dump().items():
+        setattr(q,k,v)
+    db.commit()
+    return {"ok":True}
 
 @app.delete("/api/admin/questions/{qid}")
 def delete_question(qid:int,db:Session=Depends(db),u:User=Depends(admin_only)):
@@ -420,3 +472,145 @@ def del_resource(rid:int,db:Session=Depends(db),u:User=Depends(admin_only)):
     r=db.get(Resource,rid)
     if not r: raise HTTPException(404,"Resource not found")
     db.delete(r); db.commit(); return {"ok":True}
+
+
+# ------------------------- V1.1 student APIs -------------------------
+from pydantic import Field
+from urllib.parse import urlparse
+
+class TaskIn(BaseModel):
+    title: str = Field(min_length=1, max_length=180)
+    date: str
+    minutes: int = Field(default=30, ge=5, le=1440)
+class BookmarkIn(BaseModel):
+    title: str = Field(min_length=1, max_length=200)
+    url: str
+    description: str = ""
+class PreferenceIn(BaseModel):
+    theme: str = "light"
+    compact: bool = False
+
+@app.get("/api/planner")
+def get_planner(db:Session=Depends(db),u:User=Depends(auth_user)):
+    rows=db.query(StudyTask).filter(StudyTask.user_id==u.id).order_by(StudyTask.due_date.asc(),StudyTask.id.desc()).all()
+    return [{"id":r.id,"title":r.title,"date":r.due_date,"minutes":r.minutes,"done":r.done} for r in rows]
+
+@app.post("/api/planner")
+def create_task(x:TaskIn,db:Session=Depends(db),u:User=Depends(auth_user)):
+    try: datetime.strptime(x.date,"%Y-%m-%d")
+    except ValueError: raise HTTPException(400,"date must use YYYY-MM-DD")
+    row=StudyTask(user_id=u.id,title=x.title.strip(),due_date=x.date,minutes=x.minutes)
+    db.add(row); db.commit(); db.refresh(row)
+    return {"id":row.id,"title":row.title,"date":row.due_date,"minutes":row.minutes,"done":row.done}
+
+@app.patch("/api/planner/{task_id}")
+def update_task(task_id:int,done:bool,db:Session=Depends(db),u:User=Depends(auth_user)):
+    row=db.query(StudyTask).filter_by(id=task_id,user_id=u.id).first()
+    if not row: raise HTTPException(404,"Study task not found")
+    row.done=done; db.commit(); return {"ok":True,"done":row.done}
+
+@app.delete("/api/planner/{task_id}")
+def delete_task(task_id:int,db:Session=Depends(db),u:User=Depends(auth_user)):
+    row=db.query(StudyTask).filter_by(id=task_id,user_id=u.id).first()
+    if not row: raise HTTPException(404,"Study task not found")
+    db.delete(row); db.commit(); return {"ok":True}
+
+@app.get("/api/bookmarks")
+def get_bookmarks(db:Session=Depends(db),u:User=Depends(auth_user)):
+    rows=db.query(Bookmark).filter_by(user_id=u.id).order_by(Bookmark.created_at.desc()).all()
+    return [{"id":r.id,"title":r.title,"url":r.url,"description":r.description} for r in rows]
+
+@app.post("/api/bookmarks")
+def add_bookmark(x:BookmarkIn,db:Session=Depends(db),u:User=Depends(auth_user)):
+    parsed=urlparse(x.url)
+    if parsed.scheme not in ("http","https") or not parsed.netloc: raise HTTPException(400,"A valid http(s) URL is required")
+    old=db.query(Bookmark).filter_by(user_id=u.id,url=x.url).first()
+    if old: return {"id":old.id,"ok":True,"existing":True}
+    row=Bookmark(user_id=u.id,title=x.title.strip(),url=x.url,description=x.description)
+    db.add(row); db.commit(); db.refresh(row)
+    return {"id":row.id,"ok":True}
+
+@app.delete("/api/bookmarks/{bookmark_id}")
+def remove_bookmark(bookmark_id:int,db:Session=Depends(db),u:User=Depends(auth_user)):
+    row=db.query(Bookmark).filter_by(id=bookmark_id,user_id=u.id).first()
+    if not row: raise HTTPException(404,"Bookmark not found")
+    db.delete(row); db.commit(); return {"ok":True}
+
+@app.get("/api/preferences")
+def get_preferences(db:Session=Depends(db),u:User=Depends(auth_user)):
+    p=db.query(UserPreference).filter_by(user_id=u.id).first()
+    return {"theme":p.theme,"compact":p.compact} if p else {"theme":"light","compact":False}
+
+@app.put("/api/preferences")
+def save_preferences(x:PreferenceIn,db:Session=Depends(db),u:User=Depends(auth_user)):
+    if x.theme not in ("light","dark","system"): raise HTTPException(400,"theme must be light, dark or system")
+    p=db.query(UserPreference).filter_by(user_id=u.id).first()
+    if not p: p=UserPreference(user_id=u.id); db.add(p)
+    p.theme=x.theme; p.compact=x.compact; p.updated_at=datetime.now(timezone.utc)
+    db.commit(); return {"ok":True,"theme":p.theme,"compact":p.compact}
+
+@app.get("/api/analytics")
+def analytics(db:Session=Depends(db),u:User=Depends(auth_user)):
+    attempts=db.query(Attempt).filter_by(user_id=u.id).order_by(Attempt.created_at.asc()).all()
+    answers=db.query(AttemptAnswer).join(Attempt,Attempt.id==AttemptAnswer.attempt_id).filter(Attempt.user_id==u.id).all()
+    by_topic={}
+    for a in answers:
+        q=db.get(Question,a.question_id)
+        if not q: continue
+        topic=db.get(Topic,q.topic_id); name=topic.title if topic else "Unknown"
+        row=by_topic.setdefault(name,{"attempted":0,"correct":0})
+        row["attempted"]+=1; row["correct"]+=int(a.is_correct)
+    topics=[{"topic":k,"attempted":v["attempted"],"correct":v["correct"],"accuracy":round(v["correct"]/v["attempted"]*100,2)} for k,v in by_topic.items()]
+    weak=sorted([t for t in topics if t["attempted"]>=2],key=lambda t:t["accuracy"])
+    return {"total_attempts":len(attempts),"average":round(sum(a.percentage for a in attempts)/len(attempts),2) if attempts else 0,"best_score":max((a.percentage for a in attempts),default=0),"topic_performance":topics,"weak_topics":weak[:5],"history":[{"date":a.created_at.isoformat(),"percentage":a.percentage,"score":a.score,"total":a.total} for a in attempts[-30:]]}
+
+@app.get("/api/achievements")
+def achievements(db:Session=Depends(db),u:User=Depends(auth_user)):
+    ats=db.query(Attempt).filter_by(user_id=u.id).order_by(Attempt.created_at.asc()).all()
+    xp=sum(max(5,round(a.percentage)) for a in ats)
+    days={a.created_at.date() for a in ats}; streak=0; day=datetime.now(timezone.utc).date()
+    if day not in days: day=day-timedelta(days=1)
+    while day in days: streak+=1; day=day-timedelta(days=1)
+    badges=[{"id":"first_session","title":"First Steps","unlocked":len(ats)>=1},{"id":"five_sessions","title":"Consistent Learner","unlocked":len(ats)>=5},{"id":"high_score","title":"High Achiever","unlocked":any(a.percentage>=80 for a in ats)},{"id":"streak3","title":"Three-Day Streak","unlocked":streak>=3},{"id":"xp500","title":"500 XP","unlocked":xp>=500}]
+    return {"xp":xp,"streak":streak,"badges":badges,"unlocked":sum(b["unlocked"] for b in badges)}
+
+@app.post("/api/materials/upload")
+def upload_material(file:UploadFile=File(...),course_id:Optional[int]=None,db:Session=Depends(db),u:User=Depends(auth_user)):
+    name=(file.filename or "").lower(); data=file.file.read()
+    if len(data)>12*1024*1024: raise HTTPException(413,"Maximum upload size is 12 MB")
+    extracted=""
+    try:
+        if name.endswith(".pdf"):
+            from pypdf import PdfReader
+            reader=PdfReader(io.BytesIO(data)); extracted="\n".join(page.extract_text() or "" for page in reader.pages)
+        elif name.endswith(".docx"):
+            from docx import Document
+            doc=Document(io.BytesIO(data)); extracted="\n".join(p.text for p in doc.paragraphs)
+        elif name.endswith(".pptx"):
+            from pptx import Presentation
+            prs=Presentation(io.BytesIO(data)); extracted="\n".join(sh.text for slide in prs.slides for sh in slide.shapes if hasattr(sh,"text"))
+        else: raise HTTPException(400,"Only PDF, DOCX and PPTX files are supported")
+    except HTTPException: raise
+    except ImportError: raise HTTPException(500,"Document extraction dependency is missing; install pypdf, python-docx and python-pptx")
+    except Exception as e: raise HTTPException(400,"Unable to extract this document")
+    if course_id and not db.get(Course,course_id): raise HTTPException(404,"Course not found")
+    row=StudyMaterial(user_id=u.id,course_id=course_id,filename=file.filename or "study-material",content_type=file.content_type or "application/octet-stream",extracted_text=extracted[:500000])
+    db.add(row); db.commit(); db.refresh(row)
+    return {"id":row.id,"filename":row.filename,"characters_extracted":len(extracted),"key_points_available":bool(extracted.strip())}
+
+@app.get("/api/materials")
+def list_materials(db:Session=Depends(db),u:User=Depends(auth_user)):
+    rows=db.query(StudyMaterial).filter_by(user_id=u.id).order_by(StudyMaterial.created_at.desc()).limit(100).all()
+    return [{"id":r.id,"filename":r.filename,"course_id":r.course_id,"characters_extracted":len(r.extracted_text or ""),"created_at":r.created_at.isoformat()} for r in rows]
+
+@app.get("/api/materials/{material_id}")
+def read_material(material_id:int,db:Session=Depends(db),u:User=Depends(auth_user)):
+    row=db.query(StudyMaterial).filter_by(id=material_id,user_id=u.id).first()
+    if not row: raise HTTPException(404,"Study material not found")
+    return {"id":row.id,"filename":row.filename,"text":row.extracted_text}
+
+@app.delete("/api/materials/{material_id}")
+def delete_material(material_id:int,db:Session=Depends(db),u:User=Depends(auth_user)):
+    row=db.query(StudyMaterial).filter_by(id=material_id,user_id=u.id).first()
+    if not row: raise HTTPException(404,"Study material not found")
+    db.delete(row); db.commit(); return {"ok":True}
