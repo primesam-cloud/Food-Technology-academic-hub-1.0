@@ -5,7 +5,7 @@ from typing import Optional
 from fastapi import FastAPI, Depends, HTTPException, UploadFile, File, Query
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, EmailStr, Field
-from sqlalchemy import create_engine, String, Text, Integer, Boolean, DateTime, ForeignKey, Float, func
+from sqlalchemy import create_engine, String, Text, Integer, Boolean, DateTime, ForeignKey, Float, func, text
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, relationship, sessionmaker, Session
 from passlib.context import CryptContext
 import jwt
@@ -132,7 +132,14 @@ JWT_ALG = "HS256"
 
 app = FastAPI(title="FoodTech Academic Hub V3", version="3.0.0")
 origins = [x.strip() for x in os.getenv("FRONTEND_ORIGIN", "*").split(",") if x.strip()]
-app.add_middleware(CORSMiddleware, allow_origins=origins, allow_credentials=True, allow_methods=["*"], allow_headers=["*"])
+allow_credentials = "*" not in origins
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=origins,
+    allow_credentials=allow_credentials,
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
 
 def db():
     s = SessionLocal()
@@ -196,7 +203,13 @@ class AnnouncementIn(BaseModel): title:str; body:str
 class ResourceIn(BaseModel): title:str; url:str; description:str=""
 
 @app.get("/api/health")
-def health(): return {"status":"ok","version":"3.1.0","database":"connected"}
+def health(db: Session = Depends(db)):
+    try:
+        db.execute(text("SELECT 1"))
+        return {"status": "ok", "version": "3.2.0", "database": "connected"}
+    except Exception as exc:
+        print(f"Health check database error: {type(exc).__name__}: {exc}")
+        raise HTTPException(status_code=503, detail="Database unavailable")
 
 @app.post("/api/auth/register")
 def register(x:RegisterIn, db:Session=Depends(db)):
@@ -262,10 +275,23 @@ def mock_submit(x:SubmitIn,db:Session=Depends(db),u:User=Depends(auth_user)):
     db.commit(); return {"attempt_id":a.id,"score":correct,"total":total,"percentage":pct,"details":details}
 
 @app.get("/api/progress")
+@app.get("/api/progress/analytics")
+@app.get("/api/analytics/progress")
 def progress(db:Session=Depends(db),u:User=Depends(auth_user)):
     attempts=db.query(Attempt).filter(Attempt.user_id==u.id).order_by(Attempt.created_at.desc()).all()
     avg=round(sum(a.percentage for a in attempts)/len(attempts),2) if attempts else 0
-    return {"attempts":[{"id":a.id,"kind":a.kind,"score":a.score,"total":a.total,"percentage":a.percentage,"created_at":a.created_at.isoformat()} for a in attempts[:50]],"average":avg,"total_attempts":len(attempts)}
+    attempt_rows=[{"id":a.id,"kind":a.kind,"score":a.score,"total":a.total,"percentage":a.percentage,"created_at":a.created_at.isoformat()} for a in attempts[:50]]
+    best=max((a.percentage for a in attempts), default=0)
+    return {
+        "attempts": attempt_rows,
+        "recent_attempts": attempt_rows,
+        "average": avg,
+        "average_percentage": avg,
+        "best": round(float(best), 2),
+        "best_percentage": round(float(best), 2),
+        "total_attempts": len(attempts),
+        "totalAttempts": len(attempts),
+    }
 
 @app.get("/api/leaderboard")
 def leaderboard(db:Session=Depends(db)):
@@ -293,7 +319,7 @@ def _tutor_instructions() -> str:
 
 def _gemini_tutor_answer(api_key: str, question: str, history: list, context: str) -> tuple[str, str]:
     """Call Google's Gemini REST API using only Python's standard library."""
-    model = os.getenv("GEMINI_MODEL", "gemini-3.5-flash-lite").strip()
+    model = os.getenv("GEMINI_MODEL", "gemini-2.5-flash").strip()
     endpoint = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
     contents = []
     for item in (history or [])[-8:]:
@@ -743,6 +769,25 @@ def list_course_materials(course_id: int, topic_id: Optional[int] = None, db: Se
 def get_course_material(material_id: int, db: Session = Depends(db), u: User = Depends(auth_user)):
     material = db.get(CourseMaterial, material_id)
     if not material:
+        raise HTTPException(404, "Course material not found")
+    return material_dict(material, include_text=True)
+
+@app.get("/api/courses/{course_id}/materials")
+def list_course_materials_for_course(course_id: int, topic_id: Optional[int] = None,
+                                     db: Session = Depends(db), u: User = Depends(auth_user)):
+    course = db.get(Course, course_id)
+    if not course:
+        raise HTTPException(404, "Course not found")
+    query = db.query(CourseMaterial).filter(CourseMaterial.course_id == course_id)
+    if topic_id is not None:
+        query = query.filter((CourseMaterial.topic_id == topic_id) | (CourseMaterial.topic_id.is_(None)))
+    return [material_dict(m) for m in query.order_by(CourseMaterial.created_at.desc()).all()]
+
+@app.get("/api/courses/{course_id}/materials/{material_id}")
+def get_course_material_for_course(course_id: int, material_id: int,
+                                   db: Session = Depends(db), u: User = Depends(auth_user)):
+    material = db.get(CourseMaterial, material_id)
+    if not material or material.course_id != course_id:
         raise HTTPException(404, "Course material not found")
     return material_dict(material, include_text=True)
 
