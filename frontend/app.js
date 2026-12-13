@@ -9,6 +9,20 @@ const esc = v => String(v ?? '').replace(/[&<>"']/g, c => ({
   '&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'
 }[c]));
 
+// Supports both the legacy option_a/option_b/... format and API v3's options array.
+function getQuestionOptions(q) {
+  const source = Array.isArray(q?.options)
+    ? q.options
+    : [q?.option_a, q?.option_b, q?.option_c, q?.option_d];
+
+  return source.map(option => {
+    if (option && typeof option === 'object') {
+      return option.text ?? option.label ?? option.value ?? '';
+    }
+    return option ?? '';
+  });
+}
+
 const state = {
   user: null,
   courses: [],
@@ -367,7 +381,7 @@ function renderPracticeQuestion() {
   }
 
   const q = state.practice[i];
-  const options = [q.option_a,q.option_b,q.option_c,q.option_d];
+  const options = getQuestionOptions(q);
   area.innerHTML = `
     <div class="card">
       <div class="row" style="justify-content:space-between">
@@ -510,7 +524,7 @@ function renderMock() {
 
   const i = state.mockIndex;
   const q = qs[i];
-  const opts = [q.option_a,q.option_b,q.option_c,q.option_d];
+  const opts = getQuestionOptions(q);
   const selected = state.mockAnswers[String(q.id)];
 
   area.innerHTML = `
@@ -840,9 +854,10 @@ function questionPanel() {
 
     <div class="card">
       <h3>Bulk CSV Upload</h3>
-      <input id="csv" type="file" accept=".csv">
+      <input id="csv" type="file" accept=".csv,text/csv">
       <button class="btn" onclick="uploadCSV()">Upload CSV</button>
-      <p class="muted small">Use the project's questions CSV template.</p>
+      <p class="muted small">Use the project's questions CSV template. The import report shows how many rows were added and any row-level errors.</p>
+      <div id="csvImportReport" aria-live="polite"></div>
     </div>
 
     <div class="card">
@@ -933,17 +948,42 @@ async function deleteQuestion(id) {
 async function uploadCSV() {
   const file = $('csv')?.files?.[0];
   if (!file) return notify('Choose a CSV file first.');
+  if (!file.name.toLowerCase().endsWith('.csv')) return notify('Please choose a .csv file.');
+
+  const button = document.querySelector('[onclick="uploadCSV()"]');
+  const originalLabel = button?.textContent;
+  if (button) { button.disabled = true; button.textContent = 'Importing questions…'; }
+
   try {
     const form = new FormData();
     form.append('file', file);
     const headers = token() ? {Authorization:`Bearer ${token()}`} : {};
     const res = await fetch(API + '/api/admin/questions/import', {method:'POST',headers,body:form});
     const data = await res.json().catch(()=>({}));
-    if (!res.ok) throw new Error(data.detail || data.message || 'CSV upload failed.');
-    notify('CSV uploaded successfully.', true);
-    loadAdminQuestions();
+    if (!res.ok) {
+      const detail = data.detail || data.message || data.error || 'CSV upload failed.';
+      throw new Error(typeof detail === 'string' ? detail : JSON.stringify(detail));
+    }
+
+    const added = Number(data.added ?? data.imported ?? data.success_count ?? 0);
+    const errors = Array.isArray(data.errors) ? data.errors : [];
+    const rejected = Number(data.rejected ?? data.error_count ?? errors.length);
+    const summary = `CSV import finished: ${added} question(s) added; ${rejected} row(s) rejected.`;
+    const report = $('csvImportReport');
+    if (report) {
+      report.className = 'card ' + (rejected ? 'bad' : 'good');
+      report.innerHTML = `<b>${esc(summary)}</b>` +
+        (errors.length ? `<details open><summary>View ${errors.length} import error(s)</summary><ol>${errors.map(item => `<li>Row ${esc(item.row ?? '?')}: ${esc(item.error ?? item.message ?? 'Invalid row')}</li>`).join('')}</ol></details>` : '') +
+        (!errors.length && rejected ? '<p>The server reported rejected rows but did not provide row-level details.</p>' : '');
+    }
+    notify(summary, added > 0 && rejected === 0);
+    if (added > 0) await loadAdminQuestions();
   } catch (err) {
+    const report = $('csvImportReport');
+    if (report) { report.className = 'card bad'; report.textContent = err.message; }
     notify(err.message);
+  } finally {
+    if (button) { button.disabled = false; button.textContent = originalLabel || 'Upload CSV'; }
   }
 }
 
@@ -1368,7 +1408,7 @@ function renderPracticeQuestion() {
     area.innerHTML=`<div class="card result"><h2>Practice Session Completed 🎉</h2><div class="fth-stat-grid"><div class="fth-stat"><span>Correct answers</span><strong>${state.practiceScore}/${state.practice.length}</strong></div><div class="fth-stat"><span>Accuracy</span><strong>${pct}%</strong></div></div><div class="fth-progress"><i style="width:${pct}%"></i></div><p>${pct>=80?'Excellent work. Keep maintaining this standard.':pct>=60?'Good effort. Review the explanations and strengthen weak areas.':'Use the feedback to identify topics that need more attention.'}</p><button class="btn primary" onclick="practicePage($('main'))">Practise Again</button> <button class="btn" onclick="go('progress')">View Progress</button></div>`;
     return;
   }
-  const q=state.practice[i], opts=[q.option_a,q.option_b,q.option_c,q.option_d];
+  const q=state.practice[i], opts=getQuestionOptions(q);
   const pct=Math.round(i/state.practice.length*100);
   area.innerHTML=`<div class="card"><div class="row" style="justify-content:space-between;gap:8px;flex-wrap:wrap"><b>Question ${i+1} of ${state.practice.length}</b><span class="fth-pill">${esc(q.difficulty||'Standard')}</span></div><div class="fth-progress"><i style="width:${pct}%"></i></div><h3>${esc(q.question||'')}</h3><div class="form">${opts.map((o,n)=>`<button class="btn fth-option" onclick="checkPracticeAnswer(${n})">${String.fromCharCode(65+n)}. ${esc(o||'')}</button>`).join('')}</div><div id="practiceFeedback" aria-live="polite"></div></div>`;
 }
@@ -1393,7 +1433,7 @@ function renderMock() {
   const area=$('mockArea'), qs=state.mockQuestions||[];
   if(!area)return;
   if(!qs.length){area.innerHTML='<div class="card">No questions were returned for this mock.</div>';return;}
-  const i=state.mockIndex,q=qs[i],opts=[q.option_a,q.option_b,q.option_c,q.option_d];
+  const i=state.mockIndex,q=qs[i],opts=getQuestionOptions(q);
   const answered=Object.keys(state.mockAnswers).length;
   const nav=qs.map((item,n)=>`<button type="button" class="${n===i?'current':''} ${state.mockAnswers[String(item.id)]!==undefined?'answered':''}" onclick="jumpMock(${n})" aria-label="Go to question ${n+1}">${n+1}</button>`).join('');
   area.innerHTML=`<div class="card"><div class="row" style="justify-content:space-between;gap:8px;flex-wrap:wrap"><b>Question ${i+1} of ${qs.length}</b><b id="mockTimer" class="fth-pill">${formatTime(state.mockSeconds)}</b></div><div class="fth-progress"><i style="width:${Math.round(answered/qs.length*100)}%"></i></div><p class="fth-muted">${answered} answered • ${qs.length-answered} unanswered</p><div class="fth-question-nav">${nav}</div><h3>${esc(q.question||'')}</h3><div class="form">${opts.map((o,n)=>`<button class="btn fth-option ${state.mockAnswers[String(q.id)]===n?'primary':''}" onclick="selectMockAnswer(${n})">${String.fromCharCode(65+n)}. ${esc(o||'')}</button>`).join('')}</div><div class="row" style="justify-content:space-between;gap:8px;flex-wrap:wrap;margin-top:14px"><button class="btn" onclick="moveMock(-1)" ${i===0?'disabled':''}>← Previous</button>${i===qs.length-1?`<button class="btn primary" onclick="submitMock(false)">Submit Mock</button>`:`<button class="btn primary" onclick="moveMock(1)">Next →</button>`}</div></div>`;
