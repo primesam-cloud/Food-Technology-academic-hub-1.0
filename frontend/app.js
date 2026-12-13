@@ -54,7 +54,7 @@ async function api(path, options = {}) {
 
   for (let attempt = 1; attempt <= maxAttempts; attempt++) {
     const controller = new AbortController();
-    const timeout = setTimeout(() => controller.abort(), Number(options.timeoutMs) || 22000);
+    const timeout = setTimeout(() => controller.abort(), Number(options.timeoutMs) || 30000);
     const headers = { ...(options.headers || {}), Accept: 'application/json' };
     const request = { ...options, method, headers, signal: controller.signal };
 
@@ -861,14 +861,63 @@ function questionPanel() {
     </div>
 
     <div class="card">
+      <h3>Generate Questions from PDF or Word Document</h3>
+      <p class="muted small">Upload a PDF or DOCX containing question stems, an answer key, or course content. The Hub extracts the text, asks the AI tutor to create four-option MCQs, and saves valid questions to the selected course topic.</p>
+      <form class="form" onsubmit="uploadQuestionDocument(event)">
+        <label for="docQuestionCourse">Course</label>
+        <select id="docQuestionCourse" onchange="updateDocumentQuestionTopics()" required>
+          ${state.courses.map(c=>`<option value="${Number(c.id)}">${esc(c.code)} — ${esc(c.title)}</option>`).join('')}
+        </select>
+        <label for="docQuestionTopic">Topic</label>
+        <select id="docQuestionTopic" required></select>
+        <label for="questionDocument">Question document (PDF or DOCX)</label>
+        <input id="questionDocument" type="file" accept=".pdf,.docx,application/pdf,application/vnd.openxmlformats-officedocument.wordprocessingml.document" required>
+        <label for="docQuestionCount">Number of questions to generate</label>
+        <select id="docQuestionCount">
+          <option value="5">5 questions</option>
+          <option value="10" selected>10 questions</option>
+          <option value="15">15 questions</option>
+          <option value="20">20 questions</option>
+          <option value="30">30 questions</option>
+        </select>
+        <label for="docQuestionDifficulty">Difficulty</label>
+        <select id="docQuestionDifficulty">
+          <option value="easy">Easy</option>
+          <option value="medium" selected>Medium</option>
+          <option value="hard">Hard</option>
+          <option value="mixed">Mixed difficulty</option>
+        </select>
+        <button class="btn primary" id="generateDocumentQuestionsButton" ${state.courses.length?'':'disabled'}>Generate and Add Questions</button>
+      </form>
+      <div id="documentQuestionReport" aria-live="polite"></div>
+    </div>
+
+    <div class="card">
       <h3>Question Bank</h3>
       <input id="adminQuestionSearch" placeholder="Search questions" oninput="filterAdminQuestions()">
       <div id="adminQuestionList"></div>
     </div>`;
   updateQuestionTopics();
+  updateDocumentQuestionTopics();
   loadAdminQuestions();
 }
 
+function updateDocumentQuestionTopics() {
+  const courseId = $('docQuestionCourse')?.value;
+  const course = state.courses.find(c => String(c.id) === String(courseId));
+  const select = $('docQuestionTopic');
+  if (!select) return;
+  const topics = Array.isArray(course?.topics) ? course.topics : [];
+  select.innerHTML = topics.map(t =>
+    `<option value="${Number(t.id)}">${esc(t.title || t.name || 'Topic')}</option>`
+  ).join('');
+  if (!topics.length) {
+    select.innerHTML = '<option value="">Add a topic to this course first</option>';
+  }
+  select.disabled = !topics.length;
+  const button = $('generateDocumentQuestionsButton');
+  if (button) button.disabled = !topics.length;
+}
 function updateQuestionTopics() {
   const c = state.courses.find(x => String(x.id) === String($('qc')?.value));
   const select = $('qt');
@@ -957,17 +1006,13 @@ async function uploadCSV() {
   try {
     const form = new FormData();
     form.append('file', file);
-    const headers = token() ? {Authorization:`Bearer ${token()}`} : {};
-    const res = await fetch(API + '/api/admin/questions/import', {method:'POST',headers,body:form});
-    const data = await res.json().catch(()=>({}));
-    if (!res.ok) {
-      const detail = data.detail || data.message || data.error || 'CSV upload failed.';
-      throw new Error(typeof detail === 'string' ? detail : JSON.stringify(detail));
-    }
+    const data = await api('/api/admin/questions/import', {
+      method:'POST', body:form, timeoutMs:120000
+    });
 
-    const added = Number(data.added ?? data.imported ?? data.success_count ?? 0);
-    const errors = Array.isArray(data.errors) ? data.errors : [];
-    const rejected = Number(data.rejected ?? data.error_count ?? errors.length);
+    const added = Number(data?.added ?? data?.imported ?? data?.success_count ?? 0);
+    const errors = Array.isArray(data?.errors) ? data.errors : [];
+    const rejected = Number(data?.rejected ?? data?.error_count ?? errors.length);
     const summary = `CSV import finished: ${added} question(s) added; ${rejected} row(s) rejected.`;
     const report = $('csvImportReport');
     if (report) {
@@ -984,6 +1029,238 @@ async function uploadCSV() {
     notify(err.message);
   } finally {
     if (button) { button.disabled = false; button.textContent = originalLabel || 'Upload CSV'; }
+  }
+}
+function splitDocumentForQuestionGeneration(sourceText, maxChunks = 4, chunkSize = 6500) {
+  const text = String(sourceText || '').replace(/\r/g, '').trim();
+  if (!text) return [];
+  if (text.length <= chunkSize) return [text];
+
+  const chunks = [];
+  const count = Math.min(maxChunks, Math.ceil(text.length / chunkSize));
+  for (let i = 0; i < count; i++) {
+    const centre = count === 1 ? 0 : i / (count - 1);
+    let start = Math.max(0, Math.min(text.length - chunkSize, Math.round(centre * (text.length - chunkSize))));
+    let end = Math.min(text.length, start + chunkSize);
+    if (start > 0) {
+      const boundary = text.indexOf('\n', start + chunkSize - 350);
+      if (boundary > start + chunkSize - 350 && boundary < start + chunkSize + 350) {
+        end = Math.min(text.length, boundary + 1);
+      }
+    }
+    chunks.push(text.slice(start, end));
+  }
+  return chunks;
+}
+
+function parseGeneratedQuestionPayload(answer) {
+  let raw = String(answer || '').trim();
+  raw = raw.replace(/^```(?:json)?\s*/i, '').replace(/\s*```$/i, '').trim();
+
+  let parsed;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    const firstArray = raw.indexOf('[');
+    const lastArray = raw.lastIndexOf(']');
+    const firstObject = raw.indexOf('{');
+    const lastObject = raw.lastIndexOf('}');
+    if (firstArray >= 0 && lastArray > firstArray) {
+      parsed = JSON.parse(raw.slice(firstArray, lastArray + 1));
+    } else if (firstObject >= 0 && lastObject > firstObject) {
+      parsed = JSON.parse(raw.slice(firstObject, lastObject + 1));
+    } else {
+      throw new Error('The AI response was not valid JSON. No questions were added; please try again.');
+    }
+  }
+
+  const rows = Array.isArray(parsed) ? parsed : parsed?.questions;
+  if (!Array.isArray(rows)) {
+    throw new Error('The AI response did not contain a questions array. No questions were added.');
+  }
+  return rows;
+}
+
+function normaliseGeneratedQuestion(item, courseId, topicId, difficulty) {
+  const sourceOptions = Array.isArray(item?.options) ? item.options : null;
+  const options = sourceOptions
+    ? sourceOptions.map(x => typeof x === 'object' ? (x.text ?? x.label ?? x.value ?? '') : x)
+    : [item?.option_a, item?.option_b, item?.option_c, item?.option_d];
+
+  if (options.length < 4) return null;
+  const cleanOptions = options.slice(0, 4).map(x => String(x ?? '').trim());
+  if (cleanOptions.some(x => !x)) return null;
+  if (new Set(cleanOptions.map(x => x.toLowerCase())).size !== 4) return null;
+
+  let correct = item?.correct_answer ?? item?.answer_index ?? item?.correct_option;
+  if (typeof correct === 'string') {
+    const value = correct.trim().toUpperCase();
+    if (/^[A-D]$/.test(value)) correct = value.charCodeAt(0) - 65;
+    else {
+      const match = cleanOptions.findIndex(x => x.toLowerCase() === value.toLowerCase());
+      if (match >= 0) correct = match;
+    }
+  }
+  correct = Number(correct);
+  const question = String(item?.question ?? item?.stem ?? item?.text ?? '').trim();
+  if (!question || !Number.isInteger(correct) || correct < 0 || correct > 3) return null;
+
+  return {
+    course_id:Number(courseId),
+    topic_id:Number(topicId),
+    question,
+    option_a:cleanOptions[0],
+    option_b:cleanOptions[1],
+    option_c:cleanOptions[2],
+    option_d:cleanOptions[3],
+    correct_answer:correct,
+    explanation:String(item?.explanation ?? item?.rationale ?? '').trim(),
+    difficulty:difficulty === 'mixed'
+      ? String(item?.difficulty || 'medium').toLowerCase()
+      : difficulty
+  };
+}
+
+function renderDocumentQuestionReport(report, savedQuestions, failedQuestions, extractedCharacters) {
+  if (!report) return;
+  const count = savedQuestions.length;
+  report.className = 'card ' + (count ? 'good' : 'bad');
+  report.innerHTML = `
+    <h4>${count} question(s) added to the question bank</h4>
+    <p>${Number(extractedCharacters).toLocaleString()} characters extracted from the document.</p>
+    ${failedQuestions ? `<p>${failedQuestions} question(s) could not be saved because the AI output was incomplete or the server rejected them.</p>` : ''}
+    ${count ? `<details><summary>Review generated questions</summary>
+      <ol>${savedQuestions.map(q => `<li><b>${esc(q.question)}</b>
+        <ul>${[q.option_a,q.option_b,q.option_c,q.option_d].map((o,i)=>`<li>${String.fromCharCode(65+i)}. ${esc(o)}${q.correct_answer===i?' ✓':''}</li>`).join('')}</ul>
+        ${q.explanation?`<p class="muted">${esc(q.explanation)}</p>`:''}
+      </li>`).join('')}</ol></details>` : '<p>No valid questions were saved. Check the document and try again.</p>'}`;
+}
+
+async function uploadQuestionDocument(e) {
+  e.preventDefault();
+  if (!isAdmin()) return notify('Admin access is required to upload question documents.');
+
+  const file = $('questionDocument')?.files?.[0];
+  const courseId = Number($('docQuestionCourse')?.value);
+  const topicId = Number($('docQuestionTopic')?.value);
+  const count = Number($('docQuestionCount')?.value || 10);
+  const difficulty = $('docQuestionDifficulty')?.value || 'medium';
+  const button = $('generateDocumentQuestionsButton');
+  const report = $('documentQuestionReport');
+
+  if (!file) return notify('Choose a PDF or DOCX file first.');
+  if (!/\.(pdf|docx)$/i.test(file.name)) return notify('Only PDF and DOCX files are supported. Save older .doc files as .docx first.');
+  if (file.size > 20 * 1024 * 1024) return notify('Maximum document size is 20 MB.');
+  if (!courseId || !topicId) return notify('Select both a course and a topic.');
+  if (!Number.isInteger(count) || count < 1 || count > 30) return notify('Choose between 1 and 30 questions.');
+
+  const originalLabel = button?.textContent || 'Generate and Add Questions';
+  if (button) { button.disabled = true; button.textContent = 'Uploading document…'; }
+  if (report) {
+    report.className = 'card';
+    report.textContent = 'Uploading and extracting the document…';
+  }
+
+  try {
+    const form = new FormData();
+    form.append('file', file);
+    const uploadPath = `/api/admin/course-materials/upload?course_id=${encodeURIComponent(courseId)}&topic_id=${encodeURIComponent(topicId)}`;
+    const uploaded = await api(uploadPath, {method:'POST', body:form, timeoutMs:120000});
+    if (!uploaded?.id) throw new Error('The document was uploaded, but the server did not return a material ID.');
+
+    if (report) report.textContent = 'Document extracted. Retrieving its text and generating multiple-choice questions with the AI tutor…';
+    const material = await api(`/api/course-materials/${Number(uploaded.id)}`, {timeoutMs:60000});
+    const sourceText = String(material?.text || '');
+    if (!sourceText.trim()) throw new Error('No readable text was extracted. Scanned PDFs may require OCR before they can be used.');
+
+    const chunks = splitDocumentForQuestionGeneration(sourceText);
+    if (!chunks.length) throw new Error('The uploaded document contains no extractable text.');
+
+    const baseCount = Math.floor(count / chunks.length);
+    const remainder = count % chunks.length;
+    const generated = [];
+
+    for (let i = 0; i < chunks.length; i++) {
+      const requested = baseCount + (i < remainder ? 1 : 0);
+      if (!requested) continue;
+      if (button) button.textContent = `Generating questions ${i + 1}/${chunks.length}…`;
+      const prompt = `You are preparing a high-quality university question bank for ${state.courses.find(c=>Number(c.id)===courseId)?.code || 'the selected course'}.
+Course topic: ${state.courses.find(c=>Number(c.id)===courseId)?.topics?.find(t=>Number(t.id)===topicId)?.title || 'Selected topic'}.
+Source document: ${file.name}.
+Batch ${i + 1} of ${chunks.length}. Generate exactly ${requested} multiple-choice questions from this document excerpt.
+
+RULES:
+1. If the excerpt contains existing questions, preserve their meaning and wording as closely as possible. If it contains questions without options, create three plausible distractors.
+2. If it contains notes or explanatory material rather than question stems, create questions strictly from facts stated in the excerpt.
+3. Use an answer key in the source if one is present. Otherwise select a correct answer only when it is clearly supported by the source. Do not invent facts.
+4. Every question must have exactly four distinct options (A–D) and exactly one correct answer.
+5. Make distractors plausible, technically sound and similar in style. Avoid "all of the above" and "none of the above".
+6. Include a concise explanation showing why the correct answer is correct.
+7. Difficulty requested: ${difficulty}. If "mixed", vary easy, medium and hard.
+8. Do not repeat questions from other batches. Return JSON only: no Markdown fences, preamble or commentary.
+
+Required JSON schema:
+{"questions":[{"question":"...","option_a":"...","option_b":"...","option_c":"...","option_d":"...","correct_answer":0,"explanation":"...","difficulty":"medium"}]}
+The correct_answer must be a zero-based integer: 0 for A, 1 for B, 2 for C, 3 for D.
+
+DOCUMENT EXCERPT:
+${chunks[i]}`;
+
+      const tutorResult = await api('/api/tutor', {
+        method:'POST',
+        timeoutMs:120000,
+        body:{message:prompt, history:[], course_id:courseId, topic_id:topicId}
+      });
+      const answer = tutorResult?.answer ?? tutorResult?.response ?? '';
+      if (!String(answer).trim()) throw new Error(`The AI tutor returned an empty response for batch ${i + 1}.`);
+      generated.push(...parseGeneratedQuestionPayload(answer));
+    }
+
+    const normalised = generated
+      .map(item => normaliseGeneratedQuestion(item, courseId, topicId, difficulty))
+      .filter(Boolean);
+    const valid = [];
+    const seenStems = new Set();
+    for (const question of normalised) {
+      const key = question.question.toLowerCase().replace(/[^a-z0-9]+/g, ' ').trim();
+      if (!key || seenStems.has(key)) continue;
+      seenStems.add(key);
+      valid.push(question);
+    }
+    if (!valid.length) throw new Error('The AI did not return any complete four-option questions. No questions were added.');
+
+    const savedQuestions = [];
+    let failedQuestions = generated.length - valid.length;
+    for (let i = 0; i < valid.length; i += 3) {
+      const batch = valid.slice(i, i + 3);
+      const results = await Promise.allSettled(batch.map(question =>
+        api('/api/admin/questions', {method:'POST', body:question, timeoutMs:45000})
+      ));
+      results.forEach((result, index) => {
+        if (result.status === 'fulfilled') savedQuestions.push(batch[index]);
+        else {
+          failedQuestions++;
+          console.warn('Question import failed:', result.reason);
+        }
+      });
+      if (button) button.textContent = `Saving questions ${Math.min(i + 3, valid.length)}/${valid.length}…`;
+    }
+
+    renderDocumentQuestionReport(report, savedQuestions, failedQuestions, sourceText.length);
+    if (savedQuestions.length) {
+      await loadAdminQuestions();
+      notify(`${savedQuestions.length} AI-generated question(s) added successfully.`, failedQuestions === 0);
+    } else {
+      notify('No generated questions could be saved. Check the report for details.');
+    }
+  } catch (err) {
+    if (report) {
+      report.className = 'card bad';
+      report.textContent = `${err.message} The uploaded document may still be available under the course materials.`;
+    }
+    notify(`Document question generation failed: ${err.message}`);
+  } finally {
+    if (button) { button.disabled = false; button.textContent = originalLabel; }
   }
 }
 
@@ -1339,51 +1616,134 @@ function homePage(main) {
   `;
 }
 
+async function refreshCourseCatalogue(showNotice = true) {
+  try {
+    const data = await api('/api/bootstrap', { timeoutMs: 45000 });
+    if (!Array.isArray(data?.courses)) {
+      throw new Error('The server responded, but its bootstrap response did not contain a courses list.');
+    }
+    state.courses = data.courses;
+    if (Array.isArray(data.announcements)) state.announcements = data.announcements;
+    if (Array.isArray(data.resources)) state.resources = data.resources;
+    state.lastBootstrapError = null;
+    if (state.page === 'courses') coursesPage($('main'));
+    if (showNotice) notify(`Course catalogue refreshed: ${state.courses.length} course(s).`, true);
+    return true;
+  } catch (err) {
+    state.lastBootstrapError = err.message;
+    if (showNotice) notify(`Could not refresh courses: ${err.message}`);
+    return false;
+  }
+}
+
+function courseConnectionMessage(err) {
+  const message = String(err?.message || err || 'Unknown connection error');
+  if (/failed to fetch|networkerror|load failed|fetch failed/i.test(message)) {
+    return 'The browser could not reach the Hub API. This is usually caused by the backend being asleep/unavailable, a CORS configuration issue, or an incorrect API deployment URL. The frontend cannot repair those server-side conditions by itself.';
+  }
+  return message;
+}
+
 function coursesPage(main) {
   const q = HUB_UI.courseQuery.toLowerCase().trim();
-  const courses = state.courses.filter(c => `${c.code||''} ${c.title||''} ${c.level||''} ${c.description||''} ${(c.topics||[]).map(t=>t.title||t.name||t).join(' ')}`.toLowerCase().includes(q));
+  const courses = state.courses.filter(c => `${c.code||''} ${c.title||''} ${c.level||''} ${c.description||''} ${(Array.isArray(c.topics)?c.topics:[]).map(t=>t.title||t.name||t).join(' ')}`.toLowerCase().includes(q));
   main.innerHTML = pageTitle('Course Library','Courses and learning materials are added by the department administrators.') + `
-    <div class="card"><div class="fth-course-search"><input id="courseSearch" type="search" value="${esc(HUB_UI.courseQuery)}" placeholder="Search course code, title or topic" oninput="filterCourses(this.value)"><span class="fth-pill">${courses.length} / ${state.courses.length} courses</span></div></div>
+    <div class="card">
+      <div class="fth-course-search">
+        <input id="courseSearch" type="search" value="${esc(HUB_UI.courseQuery)}" placeholder="Search course code, title or topic" oninput="filterCourses(this.value)">
+        <span class="fth-pill">${courses.length} / ${state.courses.length} courses</span>
+      </div>
+      <div class="row" style="gap:8px;flex-wrap:wrap;margin-top:10px">
+        <button class="btn" type="button" onclick="refreshCourseCatalogue(true)">↻ Refresh courses</button>
+        ${state.lastBootstrapError ? `<span class="fth-muted">Last connection issue: ${esc(courseConnectionMessage(state.lastBootstrapError))}</span>` : ''}
+      </div>
+    </div>
     <div class="grid">${courses.length ? courses.map(c=>`
       <article class="card"><div class="row" style="justify-content:space-between;gap:8px;flex-wrap:wrap"><span class="fth-pill">${esc(c.code||'Course')}</span>${c.level?`<span class="fth-muted">${esc(c.level)}</span>`:''}</div>
         <h3>${esc(c.title||'Untitled course')}</h3>${c.description?`<p>${esc(c.description)}</p>`:''}
         <div class="fth-muted">${Array.isArray(c.topics)?c.topics.length:0} topic(s)</div>
         <button class="btn primary" onclick="openCourseMaterials(${Number(c.id)})">Open course and study materials →</button>
-      </article>`).join(''):'<div class="card fth-empty">No courses have been added yet. Department administrators can add courses and upload their materials from Manage Content.</div>'}</div>`;
+      </article>`).join(''):'<div class="card fth-empty">No courses are currently available in the loaded catalogue. Select “Refresh courses”. If the connection still fails, the backend/API needs to be checked.</div>'}</div>`;
 }
 
 async function openCourseMaterials(courseId) {
-  const course=state.courses.find(c=>Number(c.id)===Number(courseId)); if(!course)return;
-  const main=$('main'); main.innerHTML=pageTitle(course.code+' — '+course.title,'Choose a topic to study its uploaded materials and AI-generated key points.')+'<div class="card">Loading topic materials…</div>';
+  const course = state.courses.find(c => Number(c.id) === Number(courseId));
+  if (!course) {
+    notify('This course is no longer in the loaded catalogue. Refresh the courses and try again.');
+    return;
+  }
+  const main = $('main');
+  const topics = Array.isArray(course.topics) ? course.topics : [];
+  main.innerHTML = pageTitle(`${course.code || ''} — ${course.title || 'Course'}`, 'Choose a topic to study its uploaded materials and AI-generated key points.') +
+    '<div class="card">Loading course materials…</div>';
+
+  let materials = [];
+  let materialsError = null;
   try {
-    const materials=await api('/api/course-materials?course_id='+encodeURIComponent(courseId));
-    state.courseMaterialCache[courseId]=materials;
-    main.innerHTML=pageTitle(course.code+' — '+course.title,'Study topic by topic. Select a topic to open its learning guide.')+
-      `<div class="card"><button class="btn" onclick="go('courses')">← Back to courses</button><p>${esc(course.description||'')}</p></div>`+
-      `<div class="grid">${(course.topics||[]).map(t=>`<article class="card"><h3>${esc(t.title)}</h3><p class="fth-muted">${esc(t.description||'')}</p><button class="btn primary" onclick="openTopicMaterials(${Number(courseId)},${Number(t.id)})">Study this topic →</button></article>`).join('')||'<div class="card">No topics have been added to this course yet.</div>'}</div>`+
-      `<section class="card"><h3>Course materials</h3>${materials.length?materials.map(m=>`<article class="fth-task"><div style="flex:1"><b>${esc(m.filename)}</b><div class="fth-mini">${m.ai_status==='ready'?'AI topic guide ready':m.ai_status==='ai_not_configured'?'Text extracted; AI processing needs configuration':'Processing status: '+esc(m.ai_status)}</div></div><button class="btn" onclick="openSharedMaterial(${Number(m.id)})">View guide</button></article>`).join(''):'<p class="fth-mini">No materials have been uploaded for this course yet.</p>'}</section>`;
-  } catch(err){main.innerHTML=pageTitle(course.title,'Course materials')+`<div class="card bad">${esc(err.message)}</div><button class="btn" onclick="go('courses')">Back</button>`;}
+    const result = await api('/api/course-materials?course_id=' + encodeURIComponent(courseId), { timeoutMs: 45000 });
+    materials = Array.isArray(result) ? result : (result?.materials || result?.results || []);
+    state.courseMaterialCache[courseId] = materials;
+  } catch (err) {
+    materialsError = err;
+  }
+
+  // Keep the course and its topics accessible even if the materials-list route
+  // is unavailable. The backend can then be aligned without hiding course data.
+  main.innerHTML = pageTitle(`${course.code || ''} — ${course.title || 'Course'}`, 'Study topic by topic. Select a topic to open its learning guide.') +
+    `<div class="card"><button class="btn" onclick="go('courses')">← Back to courses</button><p>${esc(course.description || '')}</p></div>` +
+    `<div class="grid">${topics.map(t => `<article class="card"><h3>${esc(t.title || t.name || 'Topic')}</h3><p class="fth-muted">${esc(t.description || '')}</p><button class="btn primary" onclick="openTopicMaterials(${Number(courseId)},${Number(t.id)})">Study this topic →</button></article>`).join('') || '<div class="card">No topics have been added to this course yet.</div>'}</div>` +
+    `<section class="card"><h3>Course materials</h3>${
+      materialsError
+        ? `<div class="card bad"><p><b>Materials could not be loaded.</b></p><p>${esc(courseConnectionMessage(materialsError))}</p><button class="btn" onclick="openCourseMaterials(${Number(courseId)})">Retry materials</button></div>`
+        : materials.length
+          ? materials.map(m => `<article class="fth-task"><div style="flex:1"><b>${esc(m.filename || m.title || 'Course material')}</b><div class="fth-mini">${m.ai_status==='ready'?'AI topic guide ready':m.ai_status==='ai_not_configured'?'Text extracted; AI processing needs configuration':'Processing status: '+esc(m.ai_status || 'Uploaded')}</div></div><button class="btn" onclick="openSharedMaterial(${Number(m.id)})">View guide</button></article>`).join('')
+          : '<p class="fth-mini">No materials have been uploaded for this course yet.</p>'
+    }</section>`;
 }
 
-async function openTopicMaterials(courseId,topicId) {
-  const course=state.courses.find(c=>Number(c.id)===Number(courseId)); const topic=course?.topics?.find(t=>Number(t.id)===Number(topicId)); if(!course||!topic)return;
-  const main=$('main'); main.innerHTML=pageTitle(topic.title,course.code+' — '+course.title)+'<div class="card">Loading topic guide…</div>';
+async function openTopicMaterials(courseId, topicId) {
+  const course = state.courses.find(c => Number(c.id) === Number(courseId));
+  const topic = course?.topics?.find(t => Number(t.id) === Number(topicId));
+  if (!course || !topic) {
+    notify('The selected topic could not be found. Refresh the course catalogue.');
+    return;
+  }
+  const main = $('main');
+  main.innerHTML = pageTitle(topic.title || topic.name || 'Topic', `${course.code || ''} — ${course.title || ''}`) + '<div class="card">Loading topic guide…</div>';
   try {
-    const materials=await api('/api/course-materials?course_id='+courseId+'&topic_id='+topicId);
-    const sections=[];
-    materials.forEach(m=>(m.topic_sections||[]).forEach(section=>{if(!section.topic_title||section.topic_title.toLowerCase()===topic.title.toLowerCase())sections.push({material:m,section});}));
-    main.innerHTML=pageTitle(topic.title,'Topic-by-topic learning materials and extracted key points.')+
-      `<div class="card"><button class="btn" onclick="openCourseMaterials(${courseId})">← Back to ${esc(course.code)}</button></div>`+
-      (sections.length?sections.map(({material,section})=>`<section class="card"><div class="fth-mini">Source: ${esc(material.filename)}</div><h3>${esc(section.topic_title||topic.title)}</h3><p>${esc(section.explanation||'')}</p><h4>Key points</h4><ul>${(section.key_points||[]).map(x=>`<li>${esc(x)}</li>`).join('')}</ul>${section.important_terms?.length?`<h4>Important terms</h4><ul>${section.important_terms.map(x=>`<li>${esc(x)}</li>`).join('')}</ul>`:''}${section.review_questions?.length?`<h4>Check your understanding</h4><ol>${section.review_questions.map(x=>`<li>${esc(x)}</li>`).join('')}</ol>`:''}</section>`).join(''):
-      materials.length?`<div class="card">Materials are available, but no AI topic breakdown has been generated yet. Open the course materials to view the extracted document.</div>`:'<div class="card">No study guide has been uploaded for this topic yet.</div>');
-  }catch(err){main.innerHTML=pageTitle(topic.title,'Topic materials')+`<div class="card bad">${esc(err.message)}</div>`;}
+    const result = await api('/api/course-materials?course_id=' + encodeURIComponent(courseId) + '&topic_id=' + encodeURIComponent(topicId), { timeoutMs: 45000 });
+    const materials = Array.isArray(result) ? result : (result?.materials || result?.results || []);
+    const sections = [];
+    materials.forEach(m => (Array.isArray(m.topic_sections) ? m.topic_sections : []).forEach(section => {
+      if (!section.topic_title || String(section.topic_title).toLowerCase() === String(topic.title || topic.name || '').toLowerCase()) {
+        sections.push({ material: m, section });
+      }
+    }));
+    main.innerHTML = pageTitle(topic.title || topic.name || 'Topic', 'Topic-by-topic learning materials and extracted key points.') +
+      `<div class="card"><button class="btn" onclick="openCourseMaterials(${Number(courseId)})">← Back to ${esc(course.code || 'course')}</button></div>` +
+      (sections.length
+        ? sections.map(({material,section}) => `<section class="card"><div class="fth-mini">Source: ${esc(material.filename || 'Course material')}</div><h3>${esc(section.topic_title || topic.title || topic.name || 'Topic')}</h3><p>${esc(section.explanation || '')}</p><h4>Key points</h4><ul>${(section.key_points || []).map(x=>`<li>${esc(x)}</li>`).join('')}</ul>${section.important_terms?.length?`<h4>Important terms</h4><ul>${section.important_terms.map(x=>`<li>${esc(x)}</li>`).join('')}</ul>`:''}${section.review_questions?.length?`<h4>Check your understanding</h4><ol>${section.review_questions.map(x=>`<li>${esc(x)}</li>`).join('')}</ol>`:''}</section>`).join('')
+        : materials.length
+          ? '<div class="card">Materials are available, but no AI topic breakdown has been generated yet. Open the course materials to view the extracted document.</div>'
+          : '<div class="card">No study guide has been uploaded for this topic yet.</div>');
+  } catch (err) {
+    main.innerHTML = pageTitle(topic.title || topic.name || 'Topic', 'Topic materials') +
+      `<div class="card bad"><p>${esc(courseConnectionMessage(err))}</p><button class="btn" onclick="openTopicMaterials(${Number(courseId)},${Number(topicId)})">Retry topic materials</button></div>` +
+      `<button class="btn" onclick="openCourseMaterials(${Number(courseId)})">← Back to course</button>`;
+  }
 }
 
-async function openSharedMaterial(id){
-  const main=$('main'); main.innerHTML=pageTitle('Study material','Loading extracted content…');
-  try{const m=await api('/api/course-materials/'+id);main.innerHTML=pageTitle(m.filename,'Extracted study material and AI-generated topic guide.')+
-    `<div class="card"><button class="btn" onclick="openCourseMaterials(${Number(m.course_id)})">← Back to course</button><p><b>AI status:</b> ${esc(m.ai_status)}</p><h3>Key points</h3><ul>${(m.key_points||[]).map(x=>`<li>${esc(x)}</li>`).join('')}</ul>${(m.topic_sections||[]).map(t=>`<section><h3>${esc(t.topic_title||'Topic')}</h3><p>${esc(t.explanation||'')}</p><ul>${(t.key_points||[]).map(x=>`<li>${esc(x)}</li>`).join('')}</ul></section>`).join('')}<details><summary>View extracted source text</summary><pre style="white-space:pre-wrap;overflow-wrap:anywhere">${esc(m.text||'')}</pre></details></div>`;
-  }catch(err){main.innerHTML=pageTitle('Study material','')+`<div class="card bad">${esc(err.message)}</div>`;}
+async function openSharedMaterial(id) {
+  const main = $('main');
+  main.innerHTML = pageTitle('Study material', 'Loading extracted content…');
+  try {
+    const m = await api('/api/course-materials/' + encodeURIComponent(id), { timeoutMs: 45000 });
+    main.innerHTML = pageTitle(m.filename || 'Study material', 'Extracted study material and AI-generated topic guide.') +
+      `<div class="card"><button class="btn" onclick="openCourseMaterials(${Number(m.course_id)})">← Back to course</button><p><b>AI status:</b> ${esc(m.ai_status || 'Not available')}</p><h3>Key points</h3><ul>${(m.key_points || []).map(x=>`<li>${esc(x)}</li>`).join('')}</ul>${(m.topic_sections || []).map(t=>`<section><h3>${esc(t.topic_title || 'Topic')}</h3><p>${esc(t.explanation || '')}</p><ul>${(t.key_points || []).map(x=>`<li>${esc(x)}</li>`).join('')}</ul></section>`).join('')}<details><summary>View extracted source text</summary><pre style="white-space:pre-wrap;overflow-wrap:anywhere">${esc(m.text || '')}</pre></details></div>`;
+  } catch (err) {
+    main.innerHTML = pageTitle('Study material', '') +
+      `<div class="card bad"><p>${esc(courseConnectionMessage(err))}</p><button class="btn" onclick="openSharedMaterial(${Number(id)})">Retry opening material</button></div>`;
+  }
 }
 
 function filterCourses(value) {
@@ -1489,14 +1849,20 @@ function useTutorPrompt(text) { const input=$('tutorQuestion'); if(input){input.
 async function askTutor(e) {
   e.preventDefault();const input=$('tutorQuestion'),thread=$('tutorThread'),button=$('tutorSubmit');if(!input||!thread)return;
   const message=input.value.trim();if(!message)return;
-  let history=[];try{history=JSON.parse(localStorage.getItem(HUB_UI.tutorHistoryKey())||'[]');}catch{}
-  const previous=history.slice(-10);history.push({role:'user',text:message});
+  let history=[];try{history=JSON.parse(localStorage.getItem(HUB_UI.tutorHistoryKey())||'[]');if(!Array.isArray(history))history=[];}catch{}
+  const previous=history.slice(-8);history.push({role:'user',text:message});
   thread.innerHTML=history.map(m=>`<div class="fth-chat ${m.role==='user'?'user':'assistant'}"><b>${m.role==='user'?'You':'Tutor'}</b><div>${esc(m.text)}</div></div>`).join('')+'<div class="fth-chat assistant">Tutor is analysing your question…</div>';
   input.value='';if(button)button.disabled=true;
   try{
     const courseId=Number($('tutorCourseContext')?.value||0)||null,topicId=Number($('tutorTopicContext')?.value||0)||null;
-    const data=await api('/api/tutor',{method:'POST',body:{message,history:previous,course_id:courseId,topic_id:topicId}});
-    const answer=String(data?.answer??'No response was returned.');history.push({role:'assistant',text:answer});
+    const data=await api('/api/tutor',{
+      method:'POST',
+      timeoutMs:90000,
+      body:{message,history:previous,course_id:courseId,topic_id:topicId}
+    });
+    const answer=String(data?.answer ?? data?.response ?? data?.message ?? '').trim();
+    if(!answer) throw new Error('The AI tutor returned an empty response. Check the server AI configuration and try again.');
+    history.push({role:'assistant',text:answer});
     localStorage.setItem(HUB_UI.tutorHistoryKey(),JSON.stringify(history.slice(-40)));
     thread.innerHTML=history.map(m=>`<div class="fth-chat ${m.role==='user'?'user':'assistant'}"><b>${m.role==='user'?'You':'Tutor'}</b><div>${esc(m.text)}</div></div>`).join('');
   }catch(err){history.pop();thread.innerHTML=history.map(m=>`<div class="fth-chat ${m.role==='user'?'user':'assistant'}"><b>${m.role==='user'?'You':'Tutor'}</b><div>${esc(m.text)}</div></div>`).join('')+`<div class="card bad">${esc(err.message)}</div>`;}
@@ -1515,7 +1881,7 @@ Object.assign(window, {
   submitMock, askTutor,
   studentsPanel, searchStudents, studentDetail,
   questionPanel, updateQuestionTopics, addQuestion, filterAdminQuestions,
-  deleteQuestion, uploadCSV,
+  deleteQuestion, uploadCSV, uploadQuestionDocument, updateDocumentQuestionTopics,
   coursePanel, addCourse, addTopic,
   announcementPanel, postAnnouncement, deleteAnnouncement,
   resourcePanel, addResource, deleteResource, loadPage,
@@ -1738,7 +2104,18 @@ async function fthLoadAccountFeatures() {
     ['planner', '/api/planner', v => state.plannerTasks = Array.isArray(v) ? v : []],
     ['bookmarks', '/api/bookmarks', v => state.serverBookmarks = Array.isArray(v) ? v : []],
     ['preferences', '/api/preferences', v => state.serverPreferences = v || {theme:'light',compact:false}],
-    ['analytics', '/api/analytics', v => state.serverAnalytics = v || null],
+    ['analytics', '/api/progress', v => {
+      const attempts = Array.isArray(v?.attempts) ? v.attempts : [];
+      const percentages = attempts.map(a => Number(a.percentage) || 0);
+      state.serverAnalytics = {
+        total_attempts:Number(v?.total_attempts ?? attempts.length),
+        average:Number(v?.average ?? (percentages.length ? percentages.reduce((a,b)=>a+b,0)/percentages.length : 0)),
+        best_score:percentages.length ? Math.max(...percentages) : 0,
+        topic_performance:[],
+        weak_topics:[],
+        history:attempts
+      };
+    }],
     ['achievements', '/api/achievements', v => state.serverAchievements = v || null],
     ['materials', '/api/materials', v => state.studyMaterials = Array.isArray(v) ? v : []]
   ];
@@ -1899,20 +2276,56 @@ achievementsPage = function(main) {
 /* Server-backed analytics and topic-level performance */
 progressPage = async function(main) {
   if (!state.user) return authPage(main,'login');
-  main.innerHTML=pageTitle('Performance Centre','Loading your account-level learning analytics…')+'<div class="card">Please wait…</div>';
-  let analytics=state.serverAnalytics, progress=null, error='';
-  try { [analytics,progress]=await Promise.all([api('/api/analytics'),api('/api/progress')]); state.serverAnalytics=analytics; }
-  catch(err) { error=err.message; }
-  const attempts=Array.isArray(progress?.attempts)?progress.attempts:(Array.isArray(analytics?.history)?analytics.history:[]);
-  const topics=Array.isArray(analytics?.topic_performance)?analytics.topic_performance:[];
-  const weak=Array.isArray(analytics?.weak_topics)?analytics.weak_topics:[];
-  const history=attempts.slice().reverse().slice(0,15);
-  main.innerHTML=pageTitle('Performance Centre','Review server-recorded scores, learning trends and topic-level strengths.')+`
-    ${error?`<div class="card bad">Some analytics could not be refreshed: ${esc(error)}</div>`:''}
-    <section class="fth-stat-grid"><div class="fth-stat"><span>Recorded attempts</span><strong>${Number(analytics?.total_attempts)||0}</strong></div><div class="fth-stat"><span>Average score</span><strong>${Number(analytics?.average)||0}%</strong></div><div class="fth-stat"><span>Best score</span><strong>${Number(analytics?.best_score)||0}%</strong></div><div class="fth-stat"><span>Topics analysed</span><strong>${topics.length}</strong></div></section>
-    <section class="card"><h3>Topics to strengthen</h3>${weak.length?`<div style="overflow:auto"><table><thead><tr><th>Topic</th><th>Questions attempted</th><th>Correct</th><th>Accuracy</th></tr></thead><tbody>${weak.map(t=>`<tr><td>${esc(t.topic)}</td><td>${Number(t.attempted)||0}</td><td>${Number(t.correct)||0}</td><td>${Number(t.accuracy)||0}%</td></tr>`).join('')}</tbody></table></div>`:'<p>There is not enough topic-tagged attempt data yet. Complete more server-recorded learning activities to build this analysis.</p>'}</section>
-    <section class="card"><h3>Topic performance</h3>${topics.length?`<div style="overflow:auto"><table><thead><tr><th>Topic</th><th>Attempted</th><th>Correct</th><th>Accuracy</th></tr></thead><tbody>${topics.map(t=>`<tr><td>${esc(t.topic)}</td><td>${Number(t.attempted)||0}</td><td>${Number(t.correct)||0}</td><td>${Number(t.accuracy)||0}%</td></tr>`).join('')}</tbody></table></div>`:'<p>No topic-level records available yet.</p>'}</section>
-    <section class="card"><h3>Recent server-recorded attempts</h3>${history.length?`<div style="overflow:auto"><table><thead><tr><th>Date</th><th>Score</th><th>Percentage</th></tr></thead><tbody>${history.map(a=>`<tr><td>${esc(a.created_at||a.date||'')}</td><td>${esc(a.score??'—')} / ${esc(a.total??'—')}</td><td>${Number(a.percentage)||0}%</td></tr>`).join('')}</tbody></table></div>`:'<p>No server-recorded attempts yet. Complete a mock examination to begin building your analytics.</p>'}</section>`;
+  main.innerHTML = pageTitle('Performance Centre','Loading your recorded learning activity…') + '<div class="card">Please wait…</div>';
+
+  let progress = null, error = '';
+  try {
+    progress = await api('/api/progress');
+    const attempts = Array.isArray(progress?.attempts) ? progress.attempts : [];
+    const percentages = attempts.map(a => Number(a.percentage) || 0);
+    state.serverAnalytics = {
+      total_attempts:Number(progress?.total_attempts ?? attempts.length),
+      average:Number(progress?.average ?? (percentages.length ? percentages.reduce((a,b)=>a+b,0)/percentages.length : 0)),
+      best_score:percentages.length ? Math.max(...percentages) : 0,
+      topic_performance:[],
+      weak_topics:[],
+      history:attempts
+    };
+  } catch (err) {
+    error = err.message;
+  }
+
+  const attempts = Array.isArray(progress?.attempts) ? progress.attempts : [];
+  const local = getLocalAttempts();
+  const percentages = attempts.map(a => Number(a.percentage) || 0);
+  const average = progress ? Number(progress.average ?? (percentages.length ? percentages.reduce((a,b)=>a+b,0)/percentages.length : 0)) : 0;
+  const best = percentages.length ? Math.max(...percentages) : 0;
+  const recent = attempts.slice(0,15);
+  const localAverage = getAverageAttemptScore();
+
+  main.innerHTML = pageTitle('Performance Centre','Review your server-recorded mock results and locally recorded practice activity.') + `
+    ${error ? `<div class="card bad">Server progress could not be refreshed: ${esc(error)}. Your locally recorded activity is still shown below.</div>` : ''}
+    <section class="fth-stat-grid">
+      <div class="fth-stat"><span>Server-recorded attempts</span><strong>${Number(progress?.total_attempts ?? attempts.length)}</strong></div>
+      <div class="fth-stat"><span>Server average</span><strong>${progress ? `${average.toFixed(1)}%` : '—'}</strong></div>
+      <div class="fth-stat"><span>Best server score</span><strong>${progress ? `${best.toFixed(1)}%` : '—'}</strong></div>
+      <div class="fth-stat"><span>Local practice/mock sessions</span><strong>${local.length}</strong></div>
+    </section>
+    <section class="card">
+      <h3>Recent server-recorded attempts</h3>
+      ${recent.length ? `<div style="overflow:auto"><table><thead><tr><th>Date</th><th>Activity</th><th>Score</th><th>Percentage</th></tr></thead><tbody>
+        ${recent.map(a=>`<tr><td>${esc(a.created_at ? new Date(a.created_at).toLocaleDateString() : '—')}</td><td>${esc(a.kind || 'Assessment')}</td><td>${esc(a.score ?? '—')} / ${esc(a.total ?? '—')}</td><td>${Number(a.percentage)||0}%</td></tr>`).join('')}
+      </tbody></table></div>` : '<p>No server-recorded attempts yet. Complete and submit a mock examination to build this history.</p>'}
+    </section>
+    <section class="card">
+      <h3>Local learning activity</h3>
+      ${local.length ? `<p><b>${localAverage}%</b> average across ${local.length} practice/mock session(s) recorded on this browser.</p>
+        <div class="fth-progress"><i style="width:${localAverage}%"></i></div>
+        <div style="overflow:auto"><table><thead><tr><th>Activity</th><th>Score</th><th>Date</th></tr></thead><tbody>
+          ${local.slice().reverse().slice(0,15).map(a=>`<tr><td>${esc(a.label || a.type)}</td><td>${Number(a.percentage)||0}%</td><td>${esc(a.date ? new Date(a.date).toLocaleDateString() : '—')}</td></tr>`).join('')}
+        </tbody></table></div>` : '<p>No local practice or mock sessions have been recorded on this device yet.</p>'}
+    </section>
+    <p class="fth-mini">This backend version provides overall progress records, not topic-level analytics. Topic accuracy will appear when the server records question-level topic data.</p>`;
 };
 
 /* Study materials: upload and manage personal PDF/DOCX/PPTX files */
@@ -2012,8 +2425,41 @@ Object.assign(window, {
   startApp, go, login, register, logout,
   fthAddTask, fthToggleTask, fthDeleteTask, fthSetTheme, fthSetCompact,
   fthRefreshBookmarks, fthRemoveServerBookmark,
-  fthUploadMaterial, fthReadMaterial, fthDeleteMaterial
+  fthUploadMaterial, fthReadMaterial, fthDeleteMaterial,
+  uploadQuestionDocument, updateDocumentQuestionTopics
 });
+
+/* Short-lived GET cache and in-flight deduplication reduce repeated API traffic.
+   Successful writes invalidate cached reads so question lists and progress refresh immediately. */
+const fthApiOriginal = api;
+const FTH_API_CACHE = new Map();
+const FTH_API_INFLIGHT = new Map();
+api = async function(path, options = {}) {
+  const method = String(options.method || 'GET').toUpperCase();
+  if (method !== 'GET') {
+    const result = await fthApiOriginal(path, options);
+    FTH_API_CACHE.clear();
+    return result;
+  }
+
+  const key = `${token()}::${String(path)}`;
+  const cached = FTH_API_CACHE.get(key);
+  if (cached && cached.expires > Date.now()) {
+    return cached.value == null ? cached.value : JSON.parse(JSON.stringify(cached.value));
+  }
+  if (FTH_API_INFLIGHT.has(key)) return FTH_API_INFLIGHT.get(key);
+
+  const request = fthApiOriginal(path, options).then(data => {
+    FTH_API_CACHE.set(key, {
+      value:data == null ? data : JSON.parse(JSON.stringify(data)),
+      expires:Date.now() + 5000
+    });
+    return data;
+  }).finally(() => FTH_API_INFLIGHT.delete(key));
+
+  FTH_API_INFLIGHT.set(key, request);
+  return request;
+};
 
 /* Rebind the app's primary startup after all V1.2 overrides are installed. */
 startApp();
