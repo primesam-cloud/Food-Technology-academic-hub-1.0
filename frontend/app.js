@@ -24,7 +24,8 @@ const state = {
   mockAnswers: {},
   mockTimer: null,
   mockSeconds: 0,
-  mockStartedAt: null
+  mockStartedAt: null,
+  resourceQuery: ''
 };
 
 function token() {
@@ -32,42 +33,64 @@ function token() {
 }
 
 async function api(path, options = {}) {
-  const opts = { method: 'GET', ...options };
-  const headers = { ...(opts.headers || {}) };
-  headers.Accept = 'application/json';
+  const method = String(options.method || 'GET').toUpperCase();
+  const maxAttempts = method === 'GET' ? 3 : 1; // Never repeat writes automatically.
+  let lastError;
 
-  if (opts.body !== undefined) {
-    headers['Content-Type'] = 'application/json';
-    opts.body = JSON.stringify(opts.body);
-  }
-  if (token()) headers.Authorization = `Bearer ${token()}`;
+  for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+    const controller = new AbortController();
+    const timeout = setTimeout(() => controller.abort(), 22000);
+    const headers = { ...(options.headers || {}), Accept: 'application/json' };
+    const request = { ...options, method, headers, signal: controller.signal };
 
-  let response;
-  try {
-    response = await fetch(API + path, { ...opts, headers });
-  } catch (e) {
-    throw new Error('Unable to reach the server. Check your internet connection and try again.');
-  }
-
-  const text = await response.text();
-  let data = null;
-  try { data = text ? JSON.parse(text) : null; } catch { data = text; }
-
-  if (!response.ok) {
-    let message = 'Request failed.';
-    if (data && typeof data === 'object') {
-      message = data.detail ?? data.message ?? data.error ?? data.msg ?? message;
-      if (Array.isArray(message)) {
-        message = message.map(x => typeof x === 'object' ? (x.msg || x.message || JSON.stringify(x)) : x).join('; ');
-      } else if (typeof message === 'object') {
-        message = message.message || message.msg || JSON.stringify(message);
-      }
-    } else if (typeof data === 'string' && data.trim()) {
-      message = data.slice(0, 300);
+    if (request.body !== undefined && !(request.body instanceof FormData)) {
+      headers['Content-Type'] = 'application/json';
+      request.body = JSON.stringify(request.body);
     }
-    throw new Error(String(message));
+    if (token()) headers.Authorization = `Bearer ${token()}`;
+
+    try {
+      const response = await fetch(API + path, request);
+      clearTimeout(timeout);
+      const raw = await response.text();
+      let data = null;
+      try { data = raw ? JSON.parse(raw) : null; } catch { data = raw; }
+
+      if (!response.ok) {
+        if ([502, 503, 504].includes(response.status) && attempt < maxAttempts && method === 'GET') {
+          await new Promise(resolve => setTimeout(resolve, 900 * attempt));
+          continue;
+        }
+        let message = 'Request failed.';
+        if (data && typeof data === 'object') {
+          message = data.detail ?? data.message ?? data.error ?? data.msg ?? message;
+          if (Array.isArray(message)) {
+            message = message.map(x => typeof x === 'object' ? (x.msg || x.message || JSON.stringify(x)) : x).join('; ');
+          } else if (typeof message === 'object') {
+            message = message.message || message.msg || JSON.stringify(message);
+          }
+        } else if (typeof data === 'string' && data.trim()) message = data.slice(0, 300);
+
+        // Authentication errors should not be retried.
+        if (response.status === 401 && token()) {
+          localStorage.removeItem('FTH_TOKEN');
+          state.user = null;
+        }
+        throw new Error(String(message));
+      }
+      return data;
+    } catch (err) {
+      clearTimeout(timeout);
+      lastError = err.name === 'AbortError'
+        ? new Error('The server took too long to respond. Please try again.')
+        : err;
+      if (attempt === maxAttempts || (err instanceof Error && !/fetch|network|Load failed|timed out|too long/i.test(err.message))) {
+        throw lastError;
+      }
+      await new Promise(resolve => setTimeout(resolve, 700 * attempt));
+    }
   }
-  return data;
+  throw lastError || new Error('Unable to complete the request.');
 }
 
 function notify(message, good = false) {
@@ -90,21 +113,23 @@ function stopMockTimer() {
 
 function shell() {
   const user = state.user;
+  const nav = (name, label) => `<button class="btn ${state.page === name ? 'primary' : ''}" onclick="go('${name}')">${label}</button>`;
   $('app').innerHTML = `
     <header class="topbar">
       <div class="row" style="justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap">
         <button class="btn" onclick="go('home')">🍎 FoodTech Academic Hub</button>
-        <nav class="row" style="gap:6px;flex-wrap:wrap">
-          <button class="btn" onclick="go('home')">Home</button>
-          <button class="btn" onclick="go('courses')">Courses</button>
+        <nav class="row" aria-label="Main navigation" style="gap:6px;flex-wrap:wrap">
+          ${nav('home','Home')}
+          ${nav('courses','Courses')}
           ${user ? `
-            <button class="btn" onclick="go('practice')">Practice</button>
-            <button class="btn" onclick="go('mock')">Mock</button>
-            <button class="btn" onclick="go('progress')">Progress</button>
-            <button class="btn" onclick="go('leaderboard')">Leaderboard</button>
-            <button class="btn" onclick="go('resources')">Resources</button>
-            <button class="btn" onclick="go('tutor')">Tutor</button>
-            ${user.is_admin || user.role === 'admin' ? `<button class="btn" onclick="go('admin')">Admin</button>` : ''}
+            ${nav('practice','Practice')}
+            ${nav('mock','Mock')}
+            ${nav('progress','Progress')}
+            ${nav('leaderboard','Leaderboard')}
+            ${nav('resources','Resources')}
+            ${nav('bookmarks','Saved')}
+            ${nav('tutor','Tutor')}
+            ${user.is_admin || user.role === 'admin' ? nav('admin','Admin') : ''}
             <button class="btn" onclick="logout()">Logout</button>
           ` : `<button class="btn primary" onclick="go('auth')">Login / Register</button>`}
         </nav>
@@ -119,38 +144,45 @@ function pageTitle(title, sub = '') {
 }
 
 function homePage(main) {
+  const firstName = state.user?.name ? String(state.user.name).trim().split(/\s+/)[0] : '';
+  const cards = [
+    ['courses','📚','Courses','Browse courses and available topics.'],
+    ['practice','🧠','Practice','Test your understanding with question-bank questions.'],
+    ['mock','⏱️','Mock examination','Generate a timed assessment.'],
+    ['progress','📈','Progress','Review recorded academic performance.'],
+    ['resources','📖','Study resources','Find learning resources shared by the department.'],
+    ['tutor','💬','AI tutor','Ask questions and work through difficult concepts.']
+  ];
   main.innerHTML = `
     <section class="hero card">
-      <h1>FoodTech Academic Hub 🎓</h1>
-      <p>Study smarter. Practise consistently. Track your academic progress.</p>
+      <h1>${state.user ? `Welcome${firstName ? ', ' + esc(firstName) : ' back'}!` : 'FoodTech Academic Hub 🎓'}</h1>
+      <p>Study smarter. Practise consistently. Build a stronger Food Technology learning community.</p>
       <div class="row" style="gap:8px;flex-wrap:wrap">
-        <button class="btn primary" onclick="go('${state.user ? 'practice' : 'auth'}')">
-          ${state.user ? 'Start Practice' : 'Get Started'}
-        </button>
+        <button class="btn primary" onclick="go('${state.user ? 'practice' : 'auth'}')">${state.user ? 'Start Practice' : 'Get Started'}</button>
         <button class="btn" onclick="go('courses')">Explore Courses</button>
       </div>
     </section>
-
+    ${state.user ? `
+      <section class="grid" aria-label="Your hub overview">
+        <article class="card"><h3>Courses</h3><p><b>${state.courses.length}</b> available in the hub</p></article>
+        <article class="card"><h3>Announcements</h3><p><b>${state.announcements.length}</b> published</p></article>
+        <article class="card"><h3>Resources</h3><p><b>${state.resources.length}</b> learning links</p></article>
+        <article class="card"><h3>Saved items</h3><p><b>${getBookmarks().length}</b> bookmarked resources</p></article>
+      </section>` : ''}
     ${state.announcements.length ? `
       <section>
-        <h2>Announcements</h2>
-        <div class="grid">
-          ${state.announcements.slice(0,6).map(a => `
-            <article class="card">
-              <h3>${esc(a.title || 'Announcement')}</h3>
-              <p>${esc(a.body || a.message || '')}</p>
-              ${a.created_at ? `<small class="muted">${esc(a.created_at)}</small>` : ''}
-            </article>
-          `).join('')}
-        </div>
-      </section>
-    ` : ''}
-
-    <section class="grid">
-      <div class="card"><h3>📚 Course Materials</h3><p>Access your registered courses and topics.</p></div>
-      <div class="card"><h3>🧠 Practice</h3><p>Test yourself with questions from the question bank.</p></div>
-      <div class="card"><h3>⏱️ Mock Examination</h3><p>Generate timed examinations for serious preparation.</p></div>
-      <div class="card"><h3>📈 Progress</h3><p>Monitor your academic performance.</p></div>
+        <h2>Latest Announcements</h2>
+        <div class="grid">${state.announcements.slice(0,6).map(a => `
+          <article class="card"><h3>${esc(a.title || 'Announcement')}</h3><p>${esc(a.body || a.message || '')}</p>
+          ${a.created_at ? `<small class="muted">${esc(a.created_at)}</small>` : ''}</article>
+        `).join('')}</div>
+      </section>` : ''}
+    <section>
+      <h2>Explore the Hub</h2>
+      <div class="grid">${cards.map(([page,icon,title,desc]) => `
+        <article class="card" role="button" tabindex="0" onclick="go('${page}')" onkeydown="if(event.key==='Enter'||event.key===' '){event.preventDefault();go('${page}')}" style="cursor:pointer">
+          <h3>${icon} ${title}</h3><p>${desc}</p><span class="btn">Open ${title} →</span>
+        </article>`).join('')}</div>
     </section>
   `;
 }
@@ -161,7 +193,8 @@ function coursesPage(main) {
       ${state.courses.length ? state.courses.map(c => `
         <article class="card">
           <h3>${esc(c.code || '')} — ${esc(c.title || '')}</h3>
-          ${c.unit || c.credit_unit ? `<p class="muted">Credit Unit: ${esc(c.unit ?? c.credit_unit)}</p>` : ''}
+          ${c.level ? `<p class="muted">${esc(c.level)}</p>` : ''}
+          ${c.description ? `<p>${esc(c.description)}</p>` : ''}
           ${Array.isArray(c.topics) && c.topics.length ? `
             <details>
               <summary>${c.topics.length} topic(s)</summary>
@@ -305,6 +338,7 @@ async function startPractice(e) {
     state.practice = Array.isArray(data?.questions) ? data.questions : [];
     state.practiceIndex = 0;
     state.practiceScore = 0;
+    HUB_UI.practiceSaved = false;
     renderPracticeQuestion();
   } catch (err) {
     area.innerHTML = `<div class="card bad">${esc(err.message)}</div>`;
@@ -434,6 +468,7 @@ async function generateMock(e) {
     state.mockQuestions = Array.isArray(data?.questions) ? data.questions : [];
     state.mockIndex = 0;
     state.mockAnswers = {};
+    HUB_UI.mockSaved = false;
     state.mockSeconds = Number(data?.duration_minutes ?? data?.minutes ?? body.duration_minutes) * 60;
     state.mockStartedAt = Date.now();
     if (!state.mockQuestions.length) throw new Error('The server returned no questions for this mock.');
@@ -513,7 +548,7 @@ function moveMock(delta) {
   renderMock();
 }
 
-async function submitMock(auto = false) {
+async function submitMockBase(auto = false) {
   if (!state.mockQuestions.length) return;
   if (!auto && !confirm('Submit your mock now?')) return;
   stopMockTimer();
@@ -575,16 +610,85 @@ async function leaderboardPage(main) {
   }
 }
 
+function bookmarkKey() {
+  const identity = state.user?.id ?? state.user?.email ?? 'guest';
+  return `FTH_BOOKMARKS_${String(identity).toLowerCase()}`;
+}
+
+function getBookmarks() {
+  try {
+    const value = JSON.parse(localStorage.getItem(bookmarkKey()) || '[]');
+    return Array.isArray(value) ? value : [];
+  } catch { return []; }
+}
+
+function isBookmarked(resource) {
+  const key = String(resource.id ?? resource.url ?? resource.link ?? resource.title ?? '');
+  return getBookmarks().some(item => String(item.key) === key);
+}
+
+function toggleBookmark(index) {
+  const resource = state.resources[index];
+  if (!resource) return;
+  const key = String(resource.id ?? resource.url ?? resource.link ?? resource.title ?? '');
+  let saved = getBookmarks();
+  if (saved.some(item => String(item.key) === key)) {
+    saved = saved.filter(item => String(item.key) !== key);
+    notify('Bookmark removed.');
+  } else {
+    saved.push({ key, title: resource.title || resource.name || 'Resource', url: resource.url || resource.link || '', description: resource.description || '' });
+    notify('Resource bookmarked.', true);
+  }
+  localStorage.setItem(bookmarkKey(), JSON.stringify(saved));
+  if (state.page === 'resources') resourcesPage($('main'));
+  if (state.page === 'bookmarks') bookmarksPage($('main'));
+}
+
 function resourcesPage(main) {
-  main.innerHTML = pageTitle('Resources','Study materials available in the hub.') + `
+  const q = state.resourceQuery.toLowerCase().trim();
+  const filtered = state.resources.map((r,index)=>({r,index})).filter(({r}) =>
+    `${r.title || r.name || ''} ${r.description || ''}`.toLowerCase().includes(q));
+  main.innerHTML = pageTitle('Study Resources','Search and save useful learning materials.') + `
+    <div class="card">
+      <input id="resourceSearch" type="search" value="${esc(state.resourceQuery)}" placeholder="Search by title or description" oninput="searchResources(this.value)">
+      <p class="muted">${filtered.length} of ${state.resources.length} resource(s)</p>
+    </div>
     <div class="grid">
-      ${state.resources.length ? state.resources.map(r=>`
+      ${filtered.length ? filtered.map(({r,index})=>`
         <article class="card">
-          <h3>${esc(r.title || r.name || 'Resource')}</h3>
-          <p>${esc(r.description || '')}</p>
-          ${r.url || r.link ? `<a class="btn" href="${esc(r.url || r.link)}" target="_blank" rel="noopener">Open Resource</a>` : ''}
-        </article>`).join('') : '<div class="card">No resources available.</div>'}
+          <h3>${esc(r.title || r.name || 'Resource')}</h3><p>${esc(r.description || '')}</p>
+          <div class="row" style="gap:8px;flex-wrap:wrap">
+            ${r.url || r.link ? `<a class="btn primary" href="${esc(r.url || r.link)}" target="_blank" rel="noopener noreferrer">Open Resource</a>` : '<span class="muted">No link provided</span>'}
+            <button class="btn" onclick="toggleBookmark(${index})">${isBookmarked(r) ? '★ Saved' : '☆ Save'}</button>
+          </div>
+        </article>`).join('') : '<div class="card">No matching resources found.</div>'}
     </div>`;
+}
+
+function searchResources(value) {
+  state.resourceQuery = String(value || '');
+  const cursor = $('resourceSearch')?.selectionStart ?? state.resourceQuery.length;
+  resourcesPage($('main'));
+  const input = $('resourceSearch');
+  if (input) { input.focus(); input.setSelectionRange(cursor,cursor); }
+}
+
+function bookmarksPage(main) {
+  const saved = getBookmarks();
+  main.innerHTML = pageTitle('Saved Resources','Your bookmarks are stored on this device and browser.') + `
+    <div class="grid">${saved.length ? saved.map((r,i)=>`
+      <article class="card"><h3>${esc(r.title)}</h3><p>${esc(r.description)}</p>
+      <div class="row" style="gap:8px;flex-wrap:wrap">${r.url ? `<a class="btn primary" href="${esc(r.url)}" target="_blank" rel="noopener noreferrer">Open Resource</a>` : ''}
+      <button class="btn" onclick="removeBookmark(${i})">Remove</button></div></article>
+    `).join('') : '<div class="card">You have not saved any resources yet. Open Resources and select ☆ Save.</div>'}</div>`;
+}
+
+function removeBookmark(index) {
+  const saved = getBookmarks();
+  saved.splice(index,1);
+  localStorage.setItem(bookmarkKey(),JSON.stringify(saved));
+  bookmarksPage($('main'));
+  notify('Bookmark removed.');
 }
 
 async function tutorPage(main) {
@@ -851,7 +955,8 @@ function coursePanel() {
       <form class="form" onsubmit="addCourse(event)">
         <input id="courseCode" placeholder="Course code" required>
         <input id="courseTitle" placeholder="Course title" required>
-        <input id="courseUnit" type="number" min="0" step="1" placeholder="Credit unit">
+        <input id="courseLevel" placeholder="Level e.g. 200 Level" value="200 Level">
+        <textarea id="courseDescription" placeholder="Course description (optional)"></textarea>
         <button class="btn primary">Add Course</button>
       </form>
     </div>
@@ -870,7 +975,7 @@ async function addCourse(e) {
   try {
     await api('/api/admin/courses',{method:'POST',body:{
       code:$('courseCode').value.trim(), title:$('courseTitle').value.trim(),
-      credit_unit:Number($('courseUnit').value || 0)
+      level:$('courseLevel').value.trim(), description:$('courseDescription').value.trim()
     }});
     notify('Course added.',true);
     await boot();
@@ -999,21 +1104,24 @@ async function go(name) {
   if (name === 'progress') return progressPage(main);
   if (name === 'leaderboard') return leaderboardPage(main);
   if (name === 'resources') return resourcesPage(main);
+  if (name === 'bookmarks') return bookmarksPage(main);
   if (name === 'tutor') return tutorPage(main);
   if (name === 'admin') return adminPage(main);
   homePage(main);
 }
 
 async function boot() {
-  // Load public data first so the site can still render if the optional
-  // session check fails.
+  // Public content is independent of authentication. A cold Render service may
+  // need a moment to wake, so failures must not prevent the app shell rendering.
   try {
     const b = await api('/api/bootstrap');
     state.courses = Array.isArray(b?.courses) ? b.courses : [];
     state.announcements = Array.isArray(b?.announcements) ? b.announcements : [];
     state.resources = Array.isArray(b?.resources) ? b.resources : [];
+    state.lastBootstrapError = null;
   } catch (err) {
-    console.warn('Bootstrap failed:', err);
+    state.lastBootstrapError = err.message;
+    console.warn('Bootstrap unavailable:', err);
   }
 
   if (token()) {
@@ -1022,38 +1130,323 @@ async function boot() {
       state.user = me?.user || me || null;
     } catch (err) {
       console.warn('Session check failed:', err);
-      localStorage.removeItem('FTH_TOKEN');
-      state.user = null;
+      if (/401|unauthori[sz]ed|invalid token/i.test(err.message)) {
+        localStorage.removeItem('FTH_TOKEN');
+        state.user = null;
+      }
     }
   }
 }
 
 async function startApp() {
-  $('app').innerHTML = '<div class="loading">Loading FoodTech Academic Hub…</div>';
-
-  const timeout = new Promise((_, reject) =>
-    setTimeout(() => reject(new Error('Startup timed out.')), 12000)
-  );
-
-  try {
-    await Promise.race([boot(), timeout]);
-  } catch (err) {
-    $('app').innerHTML = `
-      <div class="card" style="margin:20px">
-        <h2>FoodTech Academic Hub</h2>
-        <p class="bad">The app could not finish loading.</p>
-        <p>${esc(err.message)}</p>
-        <button class="btn primary" onclick="startApp()">Retry</button>
-        <button class="btn" onclick="go('home')">Open Offline Shell</button>
-      </div>`;
-    return;
-  }
-
+  const app = $('app');
+  if (!app) return;
+  app.innerHTML = '<div class="loading">Connecting to FoodTech Academic Hub…</div>';
+  await boot();
   go('home');
+  if (state.lastBootstrapError) {
+    notify('The hub opened, but course data could not load. Use Refresh or try again shortly.');
+  }
 }
 
+
+/* ================================================================
+   FOODTECH ACADEMIC HUB — FRONTEND ADVANCEMENT PACK
+   Additive UI improvements; existing v1.0.2 API routes are retained.
+   ================================================================ */
+
+const HUB_UI = {
+  courseQuery: '',
+  attemptKey: () => 'FTH_ATTEMPTS_' + String(state.user?.id ?? state.user?.email ?? 'guest').toLowerCase(),
+  practiceSaved: false,
+  mockSaved: false,
+  tutorHistoryKey: () => 'FTH_TUTOR_HISTORY_' + String(state.user?.id ?? state.user?.email ?? 'guest').toLowerCase()
+};
+
+function injectHubStyles() {
+  if ($('fthAdvancedStyles')) return;
+  const style = document.createElement('style');
+  style.id = 'fthAdvancedStyles';
+  style.textContent = `
+    :root{--fth-accent:#7657d5;--fth-accent-2:#9b83ef;--fth-surface:rgba(127,127,127,.07);--fth-border:rgba(127,127,127,.22)}
+    *{box-sizing:border-box}
+    .container{width:min(1180px,calc(100% - 28px));margin:22px auto 90px}
+    .topbar{position:sticky;top:0;z-index:50;backdrop-filter:blur(14px);overflow:visible}
+    .topbar nav{max-width:100%;overflow-x:auto;flex-wrap:nowrap!important;padding:4px 0;scrollbar-width:thin}
+    .topbar nav .btn{white-space:nowrap}
+    .fth-hero{position:relative;overflow:hidden;padding:clamp(22px,4vw,42px);border:1px solid var(--fth-border);background:linear-gradient(125deg,rgba(118,87,213,.19),rgba(127,127,127,.06));}
+    .fth-hero:after{content:'🎓';position:absolute;right:clamp(12px,4vw,48px);bottom:-25px;font-size:clamp(70px,12vw,145px);opacity:.10;pointer-events:none}
+    .fth-eyebrow{font-size:.78rem;letter-spacing:.13em;text-transform:uppercase;font-weight:800;opacity:.72}
+    .fth-stat-grid{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:12px;margin:16px 0}
+    .fth-stat{padding:17px;border:1px solid var(--fth-border);border-radius:16px;background:var(--fth-surface);min-width:0}
+    .fth-stat-click{display:block;width:100%;text-align:left;color:inherit;font:inherit;cursor:pointer;transition:transform .18s,border-color .18s,background .18s}
+    .fth-stat-click:hover,.fth-stat-click:focus-visible{transform:translateY(-2px);border-color:var(--fth-accent-2);outline:2px solid transparent;background:rgba(118,87,213,.12)}
+    .fth-stat-click:focus-visible,.fth-feature:focus-visible{outline:3px solid var(--fth-accent-2);outline-offset:3px}
+    .fth-stat strong{display:block;font-size:clamp(1.45rem,3vw,2rem);margin:5px 0;overflow-wrap:anywhere}
+    .fth-stat span{font-size:.88rem;opacity:.75}
+    .fth-feature-grid{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:13px}
+    .fth-feature{border:1px solid var(--fth-border);border-radius:16px;padding:18px;background:var(--fth-surface);cursor:pointer;transition:transform .18s,border-color .18s}
+    .fth-feature:hover{transform:translateY(-3px);border-color:var(--fth-accent-2)}
+    .fth-feature .fth-icon{font-size:1.65rem}
+    .fth-progress{height:9px;border-radius:99px;background:rgba(127,127,127,.18);overflow:hidden;margin:10px 0}
+    .fth-progress>i{display:block;height:100%;border-radius:99px;background:linear-gradient(90deg,var(--fth-accent),var(--fth-accent-2));width:0;transition:width .25s}
+    .fth-muted{opacity:.7;font-size:.9rem}
+    .fth-course-search{display:grid;grid-template-columns:1fr auto;gap:10px;align-items:center}
+    .fth-topic-list{display:flex;flex-wrap:wrap;gap:7px;margin-top:12px}
+    .fth-topic{padding:7px 10px;border:1px solid var(--fth-border);border-radius:999px;font-size:.85rem}
+    .fth-question-nav{display:flex;flex-wrap:wrap;gap:7px;margin:14px 0}
+    .fth-question-nav button{width:38px;height:38px;border-radius:10px;border:1px solid var(--fth-border);background:var(--fth-surface);cursor:pointer}
+    .fth-question-nav button.current{outline:2px solid var(--fth-accent)}
+    .fth-question-nav button.answered{background:rgba(54,160,105,.17);border-color:rgba(54,160,105,.5)}
+    .fth-option{width:100%;text-align:left;white-space:normal;line-height:1.45;padding:12px 14px}
+    .fth-chart{display:flex;align-items:end;gap:10px;min-height:170px;padding:16px 8px 4px;border-bottom:1px solid var(--fth-border)}
+    .fth-chart-col{flex:1;min-width:0;text-align:center;display:flex;flex-direction:column;justify-content:end;align-items:center;height:150px;gap:6px}
+    .fth-chart-bar{width:min(42px,75%);min-height:3px;border-radius:8px 8px 2px 2px;background:linear-gradient(180deg,var(--fth-accent-2),var(--fth-accent));}
+    .fth-chart-label{font-size:.72rem;opacity:.72;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;max-width:100%}
+    .fth-tutor-thread{display:grid;gap:12px;margin:14px 0}
+    .fth-chat{padding:13px 15px;border:1px solid var(--fth-border);border-radius:14px;max-width:92%;white-space:pre-wrap;overflow-wrap:anywhere}
+    .fth-chat.user{margin-left:auto;background:rgba(118,87,213,.15)}
+    .fth-chat.assistant{margin-right:auto;background:var(--fth-surface)}
+    .fth-bottom-nav{display:none}
+    .fth-empty{text-align:center;padding:28px 16px;border:1px dashed var(--fth-border);border-radius:15px;opacity:.8}
+    .fth-section-head{display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap;margin:22px 0 10px}
+    .fth-pill{display:inline-flex;padding:5px 9px;border-radius:99px;background:rgba(118,87,213,.14);font-size:.78rem}
+    @media(max-width:760px){
+      .fth-stat-grid{grid-template-columns:repeat(2,minmax(0,1fr))}
+      .fth-feature-grid{grid-template-columns:repeat(2,minmax(0,1fr))}
+      .topbar{position:relative}
+      .topbar>div{align-items:flex-start!important}
+      .topbar nav{padding-bottom:8px}
+      .container{width:min(100% - 20px,680px);margin-top:14px}
+    }
+    @media(max-width:440px){
+      .fth-feature-grid{grid-template-columns:1fr}
+      .fth-course-search{grid-template-columns:1fr}
+      .fth-stat{padding:13px}
+      .fth-chat{max-width:100%}
+    }
+  `;
+  document.head.appendChild(style);
+}
+
+function getLocalAttempts() {
+  try {
+    const data = JSON.parse(localStorage.getItem(HUB_UI.attemptKey()) || '[]');
+    return Array.isArray(data) ? data : [];
+  } catch { return []; }
+}
+
+function saveLocalAttempt(type, score, total, label = '') {
+  const attempts = getLocalAttempts();
+  attempts.push({type, score:Number(score)||0, total:Number(total)||0,
+    percentage: total ? Math.round((Number(score)||0) / Number(total) * 100) : 0,
+    label:String(label || ''), date:new Date().toISOString()});
+  localStorage.setItem(HUB_UI.attemptKey(), JSON.stringify(attempts.slice(-100)));
+}
+
+function getAverageAttemptScore() {
+  const rows = getLocalAttempts();
+  if (!rows.length) return 0;
+  return Math.round(rows.reduce((sum,x)=>sum+(Number(x.percentage)||0),0)/rows.length);
+}
+
+function homePage(main) {
+  const user = state.user;
+  const firstName = user?.name ? String(user.name).trim().split(/\s+/)[0] : '';
+  const attempts = getLocalAttempts();
+  const average = getAverageAttemptScore();
+  const saved = getBookmarks().length;
+  const features = [
+    ['courses','📚','Course Library','Explore courses, topics and learning areas.'],
+    ['practice','🧠','Question Practice','Build mastery with instant feedback and explanations.'],
+    ['mock','⏱️','Mock Examination','Sit timed assessments under exam conditions.'],
+    ['progress','📊','Performance Centre','Review scores, attempts and learning trends.'],
+    ['tutor','✨','AI Study Tutor','Ask questions and get guided academic explanations.'],
+    ['resources','📖','Resource Library','Discover and bookmark useful study materials.'],
+    ['leaderboard','🏆','Leaderboard','See how students are performing.'],
+    ['bookmarks','🔖','Saved Materials','Return to resources you have saved.']
+  ];
+  main.innerHTML = `
+    <section class="card fth-hero">
+      <div class="fth-eyebrow">Food Technology • Academic Excellence</div>
+      <h1 style="font-size:clamp(1.8rem,5vw,3rem);margin:10px 0">${user ? `Welcome${firstName ? ', '+esc(firstName) : ' back'}!` : 'FoodTech Academic Hub'}</h1>
+      <p style="max-width:650px;font-size:1.05rem">Your academic companion for learning, practising, assessing your understanding and tracking progress.</p>
+      <div class="row" style="gap:9px;flex-wrap:wrap;margin-top:18px">
+        <button class="btn primary" onclick="go('${user?'practice':'auth'}')">${user?'Start Learning':'Create Student Account'}</button>
+        <button class="btn" onclick="go('courses')">Explore Courses</button>
+      </div>
+    </section>
+    ${state.lastBootstrapError ? `<section class="card bad"><b>Connection notice</b><p>The learning interface is available, but some live course information could not be loaded. Check your connection and retry.</p><button class="btn primary" onclick="startApp()">Retry connection</button></section>` : ''}
+    ${user ? `
+      <div class="fth-section-head"><div><h2 style="margin:0">Your Learning Dashboard</h2><div class="fth-muted">A snapshot of your activity on this device.</div></div><span class="fth-pill">${esc(user.level || user.year || 'Student')}</span></div>
+      <section class="fth-stat-grid" aria-label="Clickable learning statistics">
+        <button type="button" class="fth-stat fth-stat-click" onclick="go('courses')" aria-label="Open course library">
+          <span>Available courses</span><strong>${state.courses.length}</strong><span>Open course library →</span>
+        </button>
+        <button type="button" class="fth-stat fth-stat-click" onclick="go('progress')" aria-label="View practice and mock attempts">
+          <span>Practice & mock attempts</span><strong>${attempts.length}</strong><span>View your activity →</span>
+        </button>
+        <button type="button" class="fth-stat fth-stat-click" onclick="go('progress')" aria-label="View your average score">
+          <span>Average local score</span><strong>${average}%</strong><span>View performance →</span>
+        </button>
+        <button type="button" class="fth-stat fth-stat-click" onclick="go('bookmarks')" aria-label="Open saved resources">
+          <span>Saved resources</span><strong>${saved}</strong><span>Open saved materials →</span>
+        </button>
+      </section>
+      <section class="card"><div class="row" style="justify-content:space-between;gap:12px;flex-wrap:wrap"><div><h3 style="margin:0">Learning activity</h3><p class="fth-muted">${attempts.length ? 'Your latest recorded attempts.' : 'Complete a practice session or mock examination to start building your activity history.'}</p></div><button class="btn" onclick="go('progress')">View performance</button></div>
+        ${attempts.length ? `<div class="fth-progress"><i style="width:${average}%"></i></div><b>${average}% average across ${attempts.length} local attempt(s)</b>` : ''}
+      </section>
+    ` : ''}
+    <div class="fth-section-head"><div><h2 style="margin:0">Explore the Hub</h2><div class="fth-muted">Everything you need to study more effectively.</div></div></div>
+    <section class="fth-feature-grid">${features.map(([page,icon,title,desc])=>`
+      <article class="fth-feature" role="button" tabindex="0" onclick="go('${page}')" onkeydown="if(event.key==='Enter'||event.key===' '){event.preventDefault();go('${page}')}">
+        <div class="fth-icon">${icon}</div><h3 style="margin:9px 0 5px">${title}</h3><p class="fth-muted">${desc}</p><span class="fth-pill">Open section →</span>
+      </article>`).join('')}</section>
+    ${state.announcements.length ? `<div class="fth-section-head"><h2 style="margin:0">📢 Latest Announcements</h2><span class="fth-muted">${state.announcements.length} available</span></div>
+      <section class="grid">${state.announcements.slice(0,4).map(a=>`<article class="card"><h3>${esc(a.title||'Announcement')}</h3><p>${esc(a.body||a.message||'')}</p>${a.created_at?`<small class="fth-muted">${esc(a.created_at)}</small>`:''}</article>`).join('')}</section>`:''}
+  `;
+}
+
+function coursesPage(main) {
+  const q = HUB_UI.courseQuery.toLowerCase().trim();
+  const courses = state.courses.filter(c => `${c.code||''} ${c.title||''} ${c.level||''} ${c.description||''} ${(c.topics||[]).map(t=>t.title||t.name||t).join(' ')}`.toLowerCase().includes(q));
+  main.innerHTML = pageTitle('Course Library','Browse courses and explore their topics.') + `
+    <div class="card"><div class="fth-course-search"><input id="courseSearch" type="search" value="${esc(HUB_UI.courseQuery)}" placeholder="Search course code, title or topic" oninput="filterCourses(this.value)"><span class="fth-pill">${courses.length} / ${state.courses.length} courses</span></div></div>
+    <div class="grid">${courses.length ? courses.map(c=>`
+      <article class="card"><div class="row" style="justify-content:space-between;gap:8px;flex-wrap:wrap"><span class="fth-pill">${esc(c.code||'Course')}</span>${c.level?`<span class="fth-muted">${esc(c.level)}</span>`:''}</div>
+        <h3>${esc(c.title||'Untitled course')}</h3>${c.description?`<p>${esc(c.description)}</p>`:''}
+        <div class="fth-muted">${Array.isArray(c.topics)?c.topics.length:0} topic(s)</div>
+        ${Array.isArray(c.topics)&&c.topics.length?`<details><summary>Explore topics</summary><div class="fth-topic-list">${c.topics.map(t=>`<span class="fth-topic">${esc(t.title||t.name||t)}</span>`).join('')}</div></details>`:'<p class="fth-muted">Topics will appear here when added by an administrator.</p>'}
+      </article>`).join(''):'<div class="card fth-empty">No courses match your search.</div>'}</div>`;
+}
+
+function filterCourses(value) {
+  HUB_UI.courseQuery = String(value || '');
+  const pos = $('courseSearch')?.selectionStart ?? HUB_UI.courseQuery.length;
+  coursesPage($('main'));
+  const input = $('courseSearch');
+  if (input) { input.focus(); input.setSelectionRange(pos,pos); }
+}
+
+function renderPracticeQuestion() {
+  const area = $('practiceArea');
+  if (!area) return;
+  if (!state.practice.length) { area.innerHTML='<div class="card fth-empty">No practice questions are available for this selection.</div>'; return; }
+  const i=state.practiceIndex;
+  if (i>=state.practice.length) {
+    if (!HUB_UI.practiceSaved) {
+      saveLocalAttempt('practice',state.practiceScore,state.practice.length,'Question practice');
+      HUB_UI.practiceSaved=true;
+    }
+    const pct=Math.round(state.practiceScore/state.practice.length*100);
+    area.innerHTML=`<div class="card result"><h2>Practice Session Completed 🎉</h2><div class="fth-stat-grid"><div class="fth-stat"><span>Correct answers</span><strong>${state.practiceScore}/${state.practice.length}</strong></div><div class="fth-stat"><span>Accuracy</span><strong>${pct}%</strong></div></div><div class="fth-progress"><i style="width:${pct}%"></i></div><p>${pct>=80?'Excellent work. Keep maintaining this standard.':pct>=60?'Good effort. Review the explanations and strengthen weak areas.':'Use the feedback to identify topics that need more attention.'}</p><button class="btn primary" onclick="practicePage($('main'))">Practise Again</button> <button class="btn" onclick="go('progress')">View Progress</button></div>`;
+    return;
+  }
+  const q=state.practice[i], opts=[q.option_a,q.option_b,q.option_c,q.option_d];
+  const pct=Math.round(i/state.practice.length*100);
+  area.innerHTML=`<div class="card"><div class="row" style="justify-content:space-between;gap:8px;flex-wrap:wrap"><b>Question ${i+1} of ${state.practice.length}</b><span class="fth-pill">${esc(q.difficulty||'Standard')}</span></div><div class="fth-progress"><i style="width:${pct}%"></i></div><h3>${esc(q.question||'')}</h3><div class="form">${opts.map((o,n)=>`<button class="btn fth-option" onclick="checkPracticeAnswer(${n})">${String.fromCharCode(65+n)}. ${esc(o||'')}</button>`).join('')}</div><div id="practiceFeedback" aria-live="polite"></div></div>`;
+}
+
+function checkPracticeAnswer(selected) {
+  const q=state.practice[state.practiceIndex];
+  if(!q)return;
+  const feedback=$('practiceFeedback');
+  if(feedback?.dataset.done==='1')return;
+  const hasAnswer=q.correct_answer!==undefined&&q.correct_answer!==null;
+  const correct=hasAnswer&&Number(q.correct_answer)===Number(selected);
+  if(correct)state.practiceScore++;
+  if(feedback){
+    feedback.dataset.done='1';
+    feedback.innerHTML=`<div class="card" style="margin-top:14px"><h3>${!hasAnswer?'Answer recorded':correct?'Correct! ✅':'Not quite — keep learning'}</h3>${hasAnswer&&!correct?`<p>Correct answer: <b>${String.fromCharCode(65+Number(q.correct_answer))}</b></p>`:''}${q.explanation?`<p><b>Explanation:</b> ${esc(q.explanation)}</p>`:'<p class="fth-muted">No explanation has been added for this question yet.</p>'}<button class="btn primary" onclick="nextPracticeQuestion()">${state.practiceIndex+1>=state.practice.length?'Finish session':'Next question →'}</button></div>`;
+  }
+}
+
+function nextPracticeQuestion() { state.practiceIndex++; renderPracticeQuestion(); }
+
+function renderMock() {
+  const area=$('mockArea'), qs=state.mockQuestions||[];
+  if(!area)return;
+  if(!qs.length){area.innerHTML='<div class="card">No questions were returned for this mock.</div>';return;}
+  const i=state.mockIndex,q=qs[i],opts=[q.option_a,q.option_b,q.option_c,q.option_d];
+  const answered=Object.keys(state.mockAnswers).length;
+  const nav=qs.map((item,n)=>`<button type="button" class="${n===i?'current':''} ${state.mockAnswers[String(item.id)]!==undefined?'answered':''}" onclick="jumpMock(${n})" aria-label="Go to question ${n+1}">${n+1}</button>`).join('');
+  area.innerHTML=`<div class="card"><div class="row" style="justify-content:space-between;gap:8px;flex-wrap:wrap"><b>Question ${i+1} of ${qs.length}</b><b id="mockTimer" class="fth-pill">${formatTime(state.mockSeconds)}</b></div><div class="fth-progress"><i style="width:${Math.round(answered/qs.length*100)}%"></i></div><p class="fth-muted">${answered} answered • ${qs.length-answered} unanswered</p><div class="fth-question-nav">${nav}</div><h3>${esc(q.question||'')}</h3><div class="form">${opts.map((o,n)=>`<button class="btn fth-option ${state.mockAnswers[String(q.id)]===n?'primary':''}" onclick="selectMockAnswer(${n})">${String.fromCharCode(65+n)}. ${esc(o||'')}</button>`).join('')}</div><div class="row" style="justify-content:space-between;gap:8px;flex-wrap:wrap;margin-top:14px"><button class="btn" onclick="moveMock(-1)" ${i===0?'disabled':''}>← Previous</button>${i===qs.length-1?`<button class="btn primary" onclick="submitMock(false)">Submit Mock</button>`:`<button class="btn primary" onclick="moveMock(1)">Next →</button>`}</div></div>`;
+}
+
+function jumpMock(index) { if(index<0||index>=state.mockQuestions.length)return; state.mockIndex=index; renderMock(); }
+
+const submitMockOriginal = submitMockBase;
+async function submitMock(auto=false) {
+  if(!state.mockQuestions.length)return;
+  if(!auto&&!confirm(`Submit this mock? You have answered ${Object.keys(state.mockAnswers).length} of ${state.mockQuestions.length} questions.`))return;
+  await submitMockOriginal(auto);
+  const area=$('mockArea');
+  if(area && area.querySelector('.result') && !HUB_UI.mockSaved){
+    const scoreText=area.querySelector('h3')?.textContent||'';
+    const match=scoreText.match(/([0-9]+)\s*\/\s*([0-9]+)/);
+    if(match)saveLocalAttempt('mock',Number(match[1]),Number(match[2]),'Timed mock examination');
+    else {
+      const pctText=area.textContent.match(/Percentage:\s*([0-9.]+)/i);
+      if(pctText)saveLocalAttempt('mock',Number(pctText[1]),100,'Timed mock examination');
+    }
+    HUB_UI.mockSaved=true;
+  }
+}
+
+async function progressPage(main) {
+  if(!state.user)return authPage(main,'login');
+  main.innerHTML=pageTitle('Performance Centre','Loading your academic performance…')+'<div class="card">Please wait…</div>';
+  let serverRows=[],serverError='';
+  try{const data=await api('/api/progress');serverRows=Array.isArray(data)?data:(data?.progress||data?.results||[]);}catch(err){serverError=err.message;}
+  const local=getLocalAttempts(),avg=getAverageAttemptScore();
+  const recent=local.slice(-7);
+  const bars=recent.map((x,i)=>`<div class="fth-chart-col"><strong>${x.percentage}%</strong><div class="fth-chart-bar" style="height:${Math.max(4,x.percentage)}%"></div><span class="fth-chart-label">${esc(x.type==='mock'?'Mock':'Practice')} ${i+1}</span></div>`).join('');
+  main.innerHTML=pageTitle('Performance Centre','Understand your learning activity and results.')+`
+    <section class="fth-stat-grid"><div class="fth-stat"><span>Recorded attempts</span><strong>${local.length}</strong></div><div class="fth-stat"><span>Average score</span><strong>${avg}%</strong></div><div class="fth-stat"><span>Practice sessions</span><strong>${local.filter(x=>x.type==='practice').length}</strong></div><div class="fth-stat"><span>Mock examinations</span><strong>${local.filter(x=>x.type==='mock').length}</strong></div></section>
+    <div class="card"><h3>Recent performance trend</h3>${recent.length?`<div class="fth-chart">${bars}</div><p class="fth-muted">Scores recorded locally on this device. This history does not replace server-side academic records.</p>`:'<div class="fth-empty">Your chart will appear after your first completed practice or mock.</div>'}</div>
+    <div class="card"><h3>Server-recorded course progress</h3>${serverError?`<p class="fth-muted">Server progress could not be loaded: ${esc(serverError)}</p>`:''}${serverRows.length?`<div style="overflow:auto"><table><thead><tr><th>Course</th><th>Score</th><th>Attempts</th></tr></thead><tbody>${serverRows.map(r=>`<tr><td>${esc(r.course_code||r.code||r.course||'')}</td><td>${esc(r.score??r.percentage??'')}</td><td>${esc(r.attempts??r.count??'')}</td></tr>`).join('')}</tbody></table></div>`:'<p class="fth-muted">No server progress records are available yet.</p>'}</div>
+    <div class="card"><h3>Recent local attempts</h3>${local.length?`<div style="overflow:auto"><table><thead><tr><th>Activity</th><th>Score</th><th>Date</th></tr></thead><tbody>${local.slice().reverse().slice(0,15).map(x=>`<tr><td>${esc(x.label||x.type)}</td><td>${x.percentage}%</td><td>${esc(new Date(x.date).toLocaleDateString())}</td></tr>`).join('')}</tbody></table></div>`:'<p>No attempts recorded yet.</p>'}</div>`;
+}
+
+function tutorPage(main) {
+  if(!state.user)return authPage(main,'login');
+  let history=[];try{history=JSON.parse(localStorage.getItem(HUB_UI.tutorHistoryKey())||'[]');if(!Array.isArray(history))history=[];}catch{history=[];}
+  main.innerHTML=pageTitle('AI Study Tutor','Ask questions, clarify difficult concepts and strengthen your understanding.')+`
+    <div class="card"><div class="row" style="gap:8px;flex-wrap:wrap"><button class="btn" onclick="useTutorPrompt('Explain this concept step by step, using university-level Food Technology examples.')">Step-by-step explanation</button><button class="btn" onclick="useTutorPrompt('Give me a challenging university-level practice question and mark my attempt.')">Challenge me</button><button class="btn" onclick="useTutorPrompt('Explain the relevant equations, assumptions and units for this topic.')">Equations & units</button></div>
+      <div id="tutorThread" class="fth-tutor-thread" aria-live="polite">${history.map(m=>`<div class="fth-chat ${m.role==='user'?'user':'assistant'}"><b>${m.role==='user'?'You':'Tutor'}</b><div>${esc(m.text)}</div></div>`).join('')||'<div class="fth-empty">Your tutoring conversation will appear here. Ask a question to begin.</div>'}</div>
+      <form class="form" onsubmit="askTutor(event)"><textarea id="tutorQuestion" rows="4" placeholder="Ask your academic question…" required></textarea><div class="row" style="justify-content:space-between;gap:8px;flex-wrap:wrap"><span class="fth-muted">Be specific about the topic and what you find difficult.</span><button id="tutorSubmit" class="btn primary">Send question ↑</button></div></form>
+    </div>`;
+}
+
+function useTutorPrompt(text) { const input=$('tutorQuestion'); if(input){input.value=text;input.focus();} }
+
+async function askTutor(e) {
+  e.preventDefault();
+  const input=$('tutorQuestion'),thread=$('tutorThread'),button=$('tutorSubmit');
+  if(!input||!thread)return;
+  const message=input.value.trim();if(!message)return;
+  let history=[];try{history=JSON.parse(localStorage.getItem(HUB_UI.tutorHistoryKey())||'[]');}catch{}
+  history.push({role:'user',text:message});
+  thread.innerHTML=history.map(m=>`<div class="fth-chat ${m.role==='user'?'user':'assistant'}"><b>${m.role==='user'?'You':'Tutor'}</b><div>${esc(m.text)}</div></div>`).join('')+'<div class="fth-chat assistant">Tutor is preparing a response…</div>';
+  input.value='';if(button)button.disabled=true;
+  try{
+    const data=await api('/api/tutor',{method:'POST',body:{message}});
+    const answer=String(data?.answer??data?.response??data?.message??(typeof data==='string'?data:JSON.stringify(data)));
+    history.push({role:'assistant',text:answer});
+    localStorage.setItem(HUB_UI.tutorHistoryKey(),JSON.stringify(history.slice(-40)));
+    thread.innerHTML=history.map(m=>`<div class="fth-chat ${m.role==='user'?'user':'assistant'}"><b>${m.role==='user'?'You':'Tutor'}</b><div>${esc(m.text)}</div></div>`).join('');
+  }catch(err){
+    history.pop();thread.innerHTML=history.map(m=>`<div class="fth-chat ${m.role==='user'?'user':'assistant'}"><b>${m.role==='user'?'You':'Tutor'}</b><div>${esc(m.text)}</div></div>`).join('')+`<div class="card bad">${esc(err.message)}</div>`;
+  }finally{if(button)button.disabled=false;}
+}
+
+/* Initialise the advanced visual layer before the app's normal startup. */
+injectHubStyles();
+window.filterCourses = filterCourses;
+window.jumpMock = jumpMock;
+window.useTutorPrompt = useTutorPrompt;
 Object.assign(window, {
-  logout, go, authMode, login, register,
+  logout, go, authMode, login, register, searchResources, toggleBookmark, removeBookmark,
   startPractice, checkPracticeAnswer,
   nextPracticeQuestion, generateMock, selectMockAnswer, moveMock,
   submitMock, askTutor,
@@ -1063,7 +1456,7 @@ Object.assign(window, {
   coursePanel, addCourse, addTopic,
   announcementPanel, postAnnouncement, deleteAnnouncement,
   resourcePanel, addResource, deleteResource, loadPage,
-  startApp
+  startApp, filterCourses, jumpMock, useTutorPrompt
 });
 
 window.addEventListener('error', e => {
@@ -1075,3 +1468,176 @@ window.addEventListener('unhandledrejection', e => {
 });
 
 startApp();
+
+
+/* ================================================================
+   FRONTEND PERSONAL LEARNING FEATURES — v1.1
+   Local-first: planner, achievements, announcements inbox, settings,
+   and honest performance insights. These records stay on this device
+   until a later backend upgrade adds account-level synchronisation.
+   ================================================================ */
+const FTH_PERSONAL = {
+  key: name => 'FTH_' + name + '_' + String(state.user?.id ?? state.user?.email ?? 'guest').toLowerCase(),
+  read(name, fallback) {
+    try { const value = JSON.parse(localStorage.getItem(this.key(name)) || 'null'); return value ?? fallback; }
+    catch { return fallback; }
+  },
+  write(name, value) { localStorage.setItem(this.key(name), JSON.stringify(value)); },
+  date(value) { return new Date(value).toLocaleDateString(undefined,{day:'numeric',month:'short',year:'numeric'}); }
+};
+
+function fthPersonalStyles() {
+  if ($('fthPersonalStyles')) return;
+  const style=document.createElement('style'); style.id='fthPersonalStyles';
+  style.textContent=`
+    .fth-personal-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(220px,1fr));gap:12px;margin:14px 0}
+    .fth-task{display:flex;align-items:flex-start;gap:10px;padding:12px;border:1px solid var(--fth-border);border-radius:12px;margin:8px 0;background:var(--fth-surface)}
+    .fth-task.done{opacity:.65}.fth-task.done .fth-task-title{text-decoration:line-through}
+    .fth-mini{font-size:.86rem;color:var(--fth-muted,var(--muted,#777))}
+    .fth-action-row{display:flex;gap:8px;flex-wrap:wrap;margin-top:12px}
+    .fth-badge-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(135px,1fr));gap:10px}
+    .fth-achievement{border:1px solid var(--fth-border);border-radius:13px;padding:13px;background:var(--fth-surface)}
+    .fth-achievement.locked{opacity:.45;filter:grayscale(1)}
+    .fth-achievement .emoji{font-size:1.8rem}
+    .fth-notice{border-left:4px solid var(--fth-accent);padding:12px;margin:9px 0;background:var(--fth-surface);border-radius:8px}
+    .fth-settings-row{display:flex;justify-content:space-between;align-items:center;gap:15px;padding:14px 0;border-bottom:1px solid var(--fth-border)}
+    .fth-personal-grid .card{margin:0}.fth-compact .card{padding:12px}.fth-compact .fth-personal-grid{gap:7px}
+    @media(max-width:560px){.fth-settings-row{align-items:flex-start;flex-direction:column}}
+    body.fth-dark{background:#11131b!important;color:#f1eff8!important}
+    body.fth-dark .card,body.fth-dark .fth-stat,body.fth-dark .fth-feature{background:#1c1f2b!important;color:#f1eff8!important;border-color:#35394a!important}
+    body.fth-dark input,body.fth-dark textarea,body.fth-dark select{background:#252938!important;color:#fff!important;border-color:#454b60!important}
+  `;
+  document.head.appendChild(style);
+}
+fthPersonalStyles();
+
+const fthGoOriginal = go;
+go = async function(name) {
+  if (name==='planner') return studyPlannerPage($('main') || (shell(),$('main')));
+  if (name==='achievements') return achievementsPage($('main') || (shell(),$('main')));
+  if (name==='notifications') return notificationsPage($('main') || (shell(),$('main')));
+  if (name==='settings') return settingsPage($('main') || (shell(),$('main')));
+  return fthGoOriginal(name);
+};
+
+const fthHomeOriginal = homePage;
+homePage = function(main) {
+  fthHomeOriginal(main);
+  const tasks=FTH_PERSONAL.read('PLANNER',[]);
+  const pending=tasks.filter(t=>!t.done).length;
+  const notices=Array.isArray(state.announcements)?state.announcements.length:0;
+  const attempts=getLocalAttempts();
+  main.insertAdjacentHTML('beforeend',`
+    <div class="fth-section-head"><div><h2 style="margin:0">Your Personal Study Tools</h2><div class="fth-mini">Plan your work, monitor consistency and manage your learning space.</div></div></div>
+    <section class="fth-personal-grid">
+      <button class="card fth-stat-click" onclick="go('planner')"><span>🗓️ Study planner</span><strong>${pending}</strong><span class="fth-mini">Pending study tasks · Open planner →</span></button>
+      <button class="card fth-stat-click" onclick="go('achievements')"><span>🏅 Achievements</span><strong>${fthAchievementCount()}</strong><span class="fth-mini">Milestones unlocked · View achievements →</span></button>
+      <button class="card fth-stat-click" onclick="go('notifications')"><span>🔔 Announcements</span><strong>${notices}</strong><span class="fth-mini">Department updates · Open inbox →</span></button>
+      <button class="card fth-stat-click" onclick="go('settings')"><span>⚙️ Personalisation</span><strong>›</strong><span class="fth-mini">Theme and preferences · Settings →</span></button>
+    </section>
+    <section class="card"><div class="row" style="justify-content:space-between;gap:10px;flex-wrap:wrap"><div><h3 style="margin:0">Consistency snapshot</h3><p class="fth-mini">Based on completed sessions recorded on this device.</p></div><button class="btn" onclick="go('achievements')">View milestones</button></div>
+      <div class="fth-personal-grid"><div><strong>${attempts.length}</strong><div class="fth-mini">Sessions recorded</div></div><div><strong>${fthCurrentStreak()}</strong><div class="fth-mini">Day streak</div></div><div><strong>${fthXP()}</strong><div class="fth-mini">Learning XP</div></div></div>
+    </section>`);
+};
+
+function fthXP(){return getLocalAttempts().reduce((n,a)=>n+Math.max(5,Math.round(Number(a.percentage)||0)),0);}
+function fthCurrentStreak(){
+  const dates=[...new Set(getLocalAttempts().map(a=>new Date(a.date).toISOString().slice(0,10)))].sort().reverse();
+  if(!dates.length)return 0;
+  let streak=0, cursor=new Date(); cursor.setHours(0,0,0,0);
+  const today=cursor.toISOString().slice(0,10);
+  if(dates[0]!==today){cursor.setDate(cursor.getDate()-1);if(dates[0]!==cursor.toISOString().slice(0,10))return 0;}
+  for(const d of dates){if(d===cursor.toISOString().slice(0,10)){streak++;cursor.setDate(cursor.getDate()-1);}else break;}
+  return streak;
+}
+function fthAchievementCount(){return fthAchievements().filter(x=>x.unlocked).length;}
+function fthAchievements(){
+  const attempts=getLocalAttempts(), xp=fthXP(), streak=fthCurrentStreak();
+  const perfect=attempts.some(a=>Number(a.percentage)>=100);
+  const milestones=[
+    ['first','🌱','First Step','Complete your first practice or mock session.',attempts.length>=1],
+    ['five','📚','Getting Consistent','Complete five learning sessions.',attempts.length>=5],
+    ['ten','🔥','Committed Learner','Complete ten learning sessions.',attempts.length>=10],
+    ['eighty','🎯','Strong Accuracy','Record a score of at least 80%.',attempts.some(a=>Number(a.percentage)>=80)],
+    ['perfect','💎','Perfect Attempt','Record a 100% session.',perfect],
+    ['streak3','🗓️','Three-Day Streak','Study on three consecutive days.',streak>=3],
+    ['xp500','⭐','500 XP','Earn at least 500 learning XP.',xp>=500]
+  ];
+  return milestones.map(x=>({id:x[0],emoji:x[1],title:x[2],desc:x[3],unlocked:x[4]}));
+}
+
+function studyPlannerPage(main){
+  if(!state.user)return authPage(main,'login');
+  const tasks=FTH_PERSONAL.read('PLANNER',[]);
+  const today=new Date().toISOString().slice(0,10);
+  main.innerHTML=pageTitle('Study Planner','Create a realistic plan and mark each task as you complete it.')+`
+    <section class="card"><h3>Add a study task</h3><form class="form" onsubmit="fthAddTask(event)">
+      <label for="fthTaskTitle">Task or topic</label><input id="fthTaskTitle" maxlength="120" required placeholder="e.g. Revise heat transfer mechanisms">
+      <div class="fth-personal-grid"><div><label for="fthTaskDate">Target date</label><input id="fthTaskDate" type="date" min="${today}" value="${today}" required></div><div><label for="fthTaskDuration">Planned minutes</label><input id="fthTaskDuration" type="number" min="5" max="600" value="60" required></div></div>
+      <button class="btn primary">Add to planner</button></form></section>
+    <section class="card"><div class="row" style="justify-content:space-between;flex-wrap:wrap"><h3>My study tasks</h3><span class="fth-pill">${tasks.filter(t=>!t.done).length} pending</span></div>
+    ${tasks.length?tasks.slice().sort((a,b)=>a.date.localeCompare(b.date)).map(t=>`<div class="fth-task ${t.done?'done':''}"><input type="checkbox" ${t.done?'checked':''} aria-label="Mark ${esc(t.title)} complete" onchange="fthToggleTask('${t.id}',this.checked)"><div style="flex:1"><b class="fth-task-title">${esc(t.title)}</b><div class="fth-mini">${FTH_PERSONAL.date(t.date)} · ${Number(t.minutes)} minutes</div></div><button class="btn" onclick="fthDeleteTask('${t.id}')">Delete</button></div>`).join(''):'<p class="fth-mini">Your planner is empty. Add your first study task above.</p>'}</section>
+    <p class="fth-mini">Planner tasks are saved in this browser on this device. They are not yet synchronised across devices.</p>`;
+}
+function fthAddTask(e){e.preventDefault();const title=$('fthTaskTitle').value.trim(),date=$('fthTaskDate').value,minutes=Number($('fthTaskDuration').value);if(!title||!date||minutes<5)return;const tasks=FTH_PERSONAL.read('PLANNER',[]);tasks.push({id:Date.now().toString(36),title,date,minutes,done:false});FTH_PERSONAL.write('PLANNER',tasks);studyPlannerPage($('main'));}
+function fthToggleTask(id,done){const tasks=FTH_PERSONAL.read('PLANNER',[]);const t=tasks.find(x=>x.id===id);if(t)t.done=done;FTH_PERSONAL.write('PLANNER',tasks);studyPlannerPage($('main'));}
+function fthDeleteTask(id){FTH_PERSONAL.write('PLANNER',FTH_PERSONAL.read('PLANNER',[]).filter(x=>x.id!==id));studyPlannerPage($('main'));}
+
+function achievementsPage(main){
+  if(!state.user)return authPage(main,'login');
+  const items=fthAchievements();
+  main.innerHTML=pageTitle('Achievements & Streaks','Recognition for consistent learning. XP and badges are calculated from sessions recorded on this device.')+`
+    <section class="fth-stat-grid"><div class="fth-stat"><span>Learning XP</span><strong>${fthXP()}</strong></div><div class="fth-stat"><span>Current streak</span><strong>${fthCurrentStreak()} day(s)</strong></div><div class="fth-stat"><span>Unlocked badges</span><strong>${fthAchievementCount()}/${items.length}</strong></div><div class="fth-stat"><span>Completed sessions</span><strong>${getLocalAttempts().length}</strong></div></section>
+    <section class="card"><h3>Milestone collection</h3><div class="fth-badge-grid">${items.map(x=>`<article class="fth-achievement ${x.unlocked?'':'locked'}"><div class="emoji">${x.emoji}</div><b>${x.title}</b><p class="fth-mini">${x.desc}</p><span class="fth-pill">${x.unlocked?'Unlocked':'Not yet unlocked'}</span></article>`).join('')}</div></section>
+    <p class="fth-mini">XP is a motivational measure, not an official academic score or departmental ranking. A streak counts consecutive calendar days with a recorded session.</p>`;
+}
+
+function notificationsPage(main){
+  const rows=Array.isArray(state.announcements)?state.announcements:[];
+  main.innerHTML=pageTitle('Announcement Centre','Department updates currently available from the hub.')+`
+    <section class="card"><div class="row" style="justify-content:space-between;flex-wrap:wrap"><h3>Latest updates</h3><button class="btn" onclick="startApp()">Refresh announcements</button></div>
+    ${rows.length?rows.map(a=>`<article class="fth-notice"><b>${esc(a.title||'Department announcement')}</b><p>${esc(a.body||a.message||'')}</p>${a.created_at?`<span class="fth-mini">${esc(a.created_at)}</span>`:''}</article>`).join(''):'<p class="fth-mini">No announcements are available right now.</p>'}</section>
+    <p class="fth-mini">This inbox displays announcements published by the hub. Browser push notifications and background reminders are not enabled yet.</p>`;
+}
+
+function settingsPage(main){
+  if(!state.user)return authPage(main,'login');
+  const dark=FTH_PERSONAL.read('DARK_MODE',false);
+  const compact=FTH_PERSONAL.read('COMPACT_VIEW',false);
+  main.innerHTML=pageTitle('Personalisation Settings','Adjust the appearance of your learning dashboard.')+`
+    <section class="card"><h3>Appearance</h3>
+      <div class="fth-settings-row"><div><b>Dark theme</b><div class="fth-mini">Use a darker interface for low-light study.</div></div><input type="checkbox" ${dark?'checked':''} onchange="fthSetTheme(this.checked)" aria-label="Enable dark theme"></div>
+      <div class="fth-settings-row"><div><b>Compact layout</b><div class="fth-mini">Reduce spacing between dashboard elements.</div></div><input type="checkbox" ${compact?'checked':''} onchange="fthSetCompact(this.checked)" aria-label="Enable compact layout"></div>
+    </section>
+    <section class="card"><h3>Data and privacy</h3><p class="fth-mini">Planner tasks, achievements, theme preferences, tutor history and local performance summaries are stored in this browser. Clearing browser data may remove them. They are not yet synchronised to your account on the server.</p><button class="btn" onclick="go('home')">Return to dashboard</button></section>`;
+}
+function fthSetTheme(enabled){FTH_PERSONAL.write('DARK_MODE',!!enabled);document.body.classList.toggle('fth-dark',!!enabled);}
+function fthSetCompact(enabled){FTH_PERSONAL.write('COMPACT_VIEW',!!enabled);document.body.classList.toggle('fth-compact',!!enabled);}
+(function restorePersonalSettings(){try{document.body.classList.toggle('fth-dark',FTH_PERSONAL.read('DARK_MODE',false));document.body.classList.toggle('fth-compact',FTH_PERSONAL.read('COMPACT_VIEW',false));}catch{}})();
+
+const fthPersonalExports={fthAddTask,fthToggleTask,fthDeleteTask,fthSetTheme,fthSetCompact};
+Object.assign(window,fthPersonalExports);
+
+
+/* Transparent performance insights: analyse only data the current tracker records. */
+const fthProgressOriginal=progressPage;
+progressPage=async function(main){
+  await fthProgressOriginal(main);
+  const rows=getLocalAttempts();
+  const recent=rows.slice(-3), previous=rows.slice(-6,-3);
+  const mean=list=>list.length?Math.round(list.reduce((n,x)=>n+(Number(x.percentage)||0),0)/list.length):null;
+  const current=mean(recent), prior=mean(previous);
+  const best=rows.length?Math.max(...rows.map(x=>Number(x.percentage)||0)):null;
+  const direction=current===null||prior===null?'Not enough sessions to compare':current>prior?'Your recent average is improving.':current<prior?'Your recent average has dipped. Review recent mistakes and revisit difficult material.':'Your recent average is holding steady.';
+  const insight=document.createElement('section');
+  insight.className='card';
+  insight.innerHTML=`<h3>Learning insights</h3>
+    <div class="fth-personal-grid">
+      <div><b>${current===null?'—':current+'%'}</b><div class="fth-mini">Average of latest ${recent.length} session(s)</div></div>
+      <div><b>${prior===null?'—':prior+'%'}</b><div class="fth-mini">Average of previous ${previous.length} session(s)</div></div>
+      <div><b>${best===null?'—':best+'%'}</b><div class="fth-mini">Best recorded session</div></div>
+    </div>
+    <p>${direction}</p>
+    <p class="fth-mini">These insights use locally recorded overall practice/mock scores. The current attempt tracker does not retain question-topic tags, so it cannot reliably identify weak topics yet. Topic-level analysis will require a question-bank and backend data upgrade.</p>`;
+  main.appendChild(insight);
+};
