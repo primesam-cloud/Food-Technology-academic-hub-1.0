@@ -1,6 +1,6 @@
 /* FoodTech Academic Hub — frontend/app.js
-   Complete replacement frontend.
-   Backend: Render v1.0.2
+   Complete replacement frontend — V1.3 AI tutor and course-material learning system.
+   Backend: Render V1.1 API
 */
 const API = 'https://food-technology-academic-hub-1-0-2.onrender.com';
 
@@ -25,7 +25,8 @@ const state = {
   mockTimer: null,
   mockSeconds: 0,
   mockStartedAt: null,
-  resourceQuery: ''
+  resourceQuery: '',
+  courseMaterialCache: {}
 };
 
 function token() {
@@ -39,7 +40,7 @@ async function api(path, options = {}) {
 
   for (let attempt = 1; attempt <= maxAttempts; attempt++) {
     const controller = new AbortController();
-    const timeout = setTimeout(() => controller.abort(), 22000);
+    const timeout = setTimeout(() => controller.abort(), Number(options.timeoutMs) || 22000);
     const headers = { ...(options.headers || {}), Accept: 'application/json' };
     const request = { ...options, method, headers, signal: controller.signal };
 
@@ -947,28 +948,19 @@ async function uploadCSV() {
 }
 
 function coursePanel() {
-  const panel = $('adminPanel');
-  if (!panel) return;
-  panel.innerHTML = `
-    <div class="card">
-      <h3>Add Course</h3>
-      <form class="form" onsubmit="addCourse(event)">
-        <input id="courseCode" placeholder="Course code" required>
-        <input id="courseTitle" placeholder="Course title" required>
-        <input id="courseLevel" placeholder="Level e.g. 200 Level" value="200 Level">
-        <textarea id="courseDescription" placeholder="Course description (optional)"></textarea>
-        <button class="btn primary">Add Course</button>
-      </form>
-    </div>
-    <div class="card">
-      <h3>Add Topic</h3>
-      <form class="form" onsubmit="addTopic(event)">
-        <select id="topicCourse">${state.courses.map(c=>`<option value="${c.id}">${esc(c.code)} — ${esc(c.title)}</option>`).join('')}</select>
-        <input id="topicTitle" placeholder="Topic title" required>
-        <button class="btn primary">Add Topic</button>
-      </form>
-    </div>`;
+  const panel=$('adminPanel');if(!panel)return;
+  panel.innerHTML=`
+    <div class="card"><h3>Course catalogue</h3><p class="fth-muted">The catalogue starts empty. Add only the courses and topics approved by the department.</p>
+      <form class="form" onsubmit="addCourse(event)"><input id="courseCode" placeholder="Course code" required><input id="courseTitle" placeholder="Course title" required><input id="courseLevel" placeholder="Level e.g. 200 Level" value="200 Level"><textarea id="courseDescription" placeholder="Course description (optional)"></textarea><button class="btn primary">Add Course</button></form>
+      <button class="btn danger" style="margin-top:12px" onclick="clearCourseCatalogue()">Remove all courses, topics, questions and shared course materials</button></div>
+    <div class="card"><h3>Add topic</h3><form class="form" onsubmit="addTopic(event)"><select id="topicCourse" required>${state.courses.map(c=>`<option value="${c.id}">${esc(c.code)} — ${esc(c.title)}</option>`).join('')}</select><input id="topicTitle" placeholder="Topic title" required><button class="btn primary" ${state.courses.length?'':'disabled'}>Add Topic</button></form></div>
+    <div class="card"><h3>Upload course materials for all students</h3><p class="fth-muted">Upload PDF, DOCX or PPTX notes. The server extracts the text and, when the AI service is configured, immediately creates key points, explanations, important terms and review questions organised topic by topic.</p>
+      <form class="form" onsubmit="uploadSharedCourseMaterial(event)"><label>Course</label><select id="sharedMaterialCourse" required onchange="updateSharedMaterialTopics()">${state.courses.map(c=>`<option value="${Number(c.id)}">${esc(c.code)} — ${esc(c.title)}</option>`).join('')}</select><label>Specific topic (optional)</label><select id="sharedMaterialTopic"><option value="">Let AI organise the material into topics</option></select><label>Material file</label><input id="sharedMaterialFile" type="file" accept=".pdf,.docx,.pptx" required><button class="btn primary" ${state.courses.length?'':'disabled'}>Upload and extract key points</button></form><div id="sharedMaterialStatus"></div></div>`;
+  updateSharedMaterialTopics();
 }
+function updateSharedMaterialTopics(){const cid=Number($('sharedMaterialCourse')?.value||0);const c=state.courses.find(x=>Number(x.id)===cid);const sel=$('sharedMaterialTopic');if(!sel)return;sel.innerHTML='<option value="">Let AI organise the material into topics</option>'+(c?.topics||[]).map(t=>`<option value="${Number(t.id)}">${esc(t.title)}</option>`).join('');}
+async function clearCourseCatalogue(){if(!confirm('This permanently removes ALL courses, topics, question-bank questions and shared course materials. Historical student attempts remain but will no longer be linked to courses. Continue?'))return;try{await api('/api/admin/catalogue',{method:'DELETE'});await boot();coursePanel();notify('The course catalogue is now empty.',true);}catch(err){notify('Could not clear catalogue: '+err.message);}}
+async function uploadSharedCourseMaterial(e){e.preventDefault();const file=$('sharedMaterialFile')?.files?.[0];if(!file)return notify('Choose a document first.');if(file.size>20*1024*1024)return notify('Maximum file size is 20 MB.');const status=$('sharedMaterialStatus');if(status)status.innerHTML='<p>Uploading and extracting document…</p>';const form=new FormData();form.append('file',file);const cid=$('sharedMaterialCourse').value;const tid=$('sharedMaterialTopic').value;let path='/api/admin/course-materials/upload?course_id='+encodeURIComponent(cid);if(tid)path+='&topic_id='+encodeURIComponent(tid);try{const result=await api(path,{method:'POST',body:form,timeoutMs:120000});try{const refreshed=await api('/api/bootstrap');state.courses=Array.isArray(refreshed?.courses)?refreshed.courses:state.courses;}catch{}if(status)status.innerHTML=`<div class="card"><b>${esc(result.filename)}</b><p>${Number(result.characters_extracted)||0} characters extracted.</p><p>${esc(result.message||'Processing complete.')}</p>${result.key_points?.length?`<h4>Key points generated</h4><ul>${result.key_points.map(x=>`<li>${esc(x)}</li>`).join('')}</ul>`:''}</div>`;notify('Course material uploaded.',true);}catch(err){if(status)status.innerHTML=`<div class="card bad">${esc(err.message)}</div>`;notify('Upload failed: '+err.message);}}
 
 async function addCourse(e) {
   e.preventDefault();
@@ -1310,14 +1302,48 @@ function homePage(main) {
 function coursesPage(main) {
   const q = HUB_UI.courseQuery.toLowerCase().trim();
   const courses = state.courses.filter(c => `${c.code||''} ${c.title||''} ${c.level||''} ${c.description||''} ${(c.topics||[]).map(t=>t.title||t.name||t).join(' ')}`.toLowerCase().includes(q));
-  main.innerHTML = pageTitle('Course Library','Browse courses and explore their topics.') + `
+  main.innerHTML = pageTitle('Course Library','Courses and learning materials are added by the department administrators.') + `
     <div class="card"><div class="fth-course-search"><input id="courseSearch" type="search" value="${esc(HUB_UI.courseQuery)}" placeholder="Search course code, title or topic" oninput="filterCourses(this.value)"><span class="fth-pill">${courses.length} / ${state.courses.length} courses</span></div></div>
     <div class="grid">${courses.length ? courses.map(c=>`
       <article class="card"><div class="row" style="justify-content:space-between;gap:8px;flex-wrap:wrap"><span class="fth-pill">${esc(c.code||'Course')}</span>${c.level?`<span class="fth-muted">${esc(c.level)}</span>`:''}</div>
         <h3>${esc(c.title||'Untitled course')}</h3>${c.description?`<p>${esc(c.description)}</p>`:''}
         <div class="fth-muted">${Array.isArray(c.topics)?c.topics.length:0} topic(s)</div>
-        ${Array.isArray(c.topics)&&c.topics.length?`<details><summary>Explore topics</summary><div class="fth-topic-list">${c.topics.map(t=>`<span class="fth-topic">${esc(t.title||t.name||t)}</span>`).join('')}</div></details>`:'<p class="fth-muted">Topics will appear here when added by an administrator.</p>'}
-      </article>`).join(''):'<div class="card fth-empty">No courses match your search.</div>'}</div>`;
+        <button class="btn primary" onclick="openCourseMaterials(${Number(c.id)})">Open course and study materials →</button>
+      </article>`).join(''):'<div class="card fth-empty">No courses have been added yet. Department administrators can add courses and upload their materials from Manage Content.</div>'}</div>`;
+}
+
+async function openCourseMaterials(courseId) {
+  const course=state.courses.find(c=>Number(c.id)===Number(courseId)); if(!course)return;
+  const main=$('main'); main.innerHTML=pageTitle(course.code+' — '+course.title,'Choose a topic to study its uploaded materials and AI-generated key points.')+'<div class="card">Loading topic materials…</div>';
+  try {
+    const materials=await api('/api/course-materials?course_id='+encodeURIComponent(courseId));
+    state.courseMaterialCache[courseId]=materials;
+    main.innerHTML=pageTitle(course.code+' — '+course.title,'Study topic by topic. Select a topic to open its learning guide.')+
+      `<div class="card"><button class="btn" onclick="go('courses')">← Back to courses</button><p>${esc(course.description||'')}</p></div>`+
+      `<div class="grid">${(course.topics||[]).map(t=>`<article class="card"><h3>${esc(t.title)}</h3><p class="fth-muted">${esc(t.description||'')}</p><button class="btn primary" onclick="openTopicMaterials(${Number(courseId)},${Number(t.id)})">Study this topic →</button></article>`).join('')||'<div class="card">No topics have been added to this course yet.</div>'}</div>`+
+      `<section class="card"><h3>Course materials</h3>${materials.length?materials.map(m=>`<article class="fth-task"><div style="flex:1"><b>${esc(m.filename)}</b><div class="fth-mini">${m.ai_status==='ready'?'AI topic guide ready':m.ai_status==='ai_not_configured'?'Text extracted; AI processing needs configuration':'Processing status: '+esc(m.ai_status)}</div></div><button class="btn" onclick="openSharedMaterial(${Number(m.id)})">View guide</button></article>`).join(''):'<p class="fth-mini">No materials have been uploaded for this course yet.</p>'}</section>`;
+  } catch(err){main.innerHTML=pageTitle(course.title,'Course materials')+`<div class="card bad">${esc(err.message)}</div><button class="btn" onclick="go('courses')">Back</button>`;}
+}
+
+async function openTopicMaterials(courseId,topicId) {
+  const course=state.courses.find(c=>Number(c.id)===Number(courseId)); const topic=course?.topics?.find(t=>Number(t.id)===Number(topicId)); if(!course||!topic)return;
+  const main=$('main'); main.innerHTML=pageTitle(topic.title,course.code+' — '+course.title)+'<div class="card">Loading topic guide…</div>';
+  try {
+    const materials=await api('/api/course-materials?course_id='+courseId+'&topic_id='+topicId);
+    const sections=[];
+    materials.forEach(m=>(m.topic_sections||[]).forEach(section=>{if(!section.topic_title||section.topic_title.toLowerCase()===topic.title.toLowerCase())sections.push({material:m,section});}));
+    main.innerHTML=pageTitle(topic.title,'Topic-by-topic learning materials and extracted key points.')+
+      `<div class="card"><button class="btn" onclick="openCourseMaterials(${courseId})">← Back to ${esc(course.code)}</button></div>`+
+      (sections.length?sections.map(({material,section})=>`<section class="card"><div class="fth-mini">Source: ${esc(material.filename)}</div><h3>${esc(section.topic_title||topic.title)}</h3><p>${esc(section.explanation||'')}</p><h4>Key points</h4><ul>${(section.key_points||[]).map(x=>`<li>${esc(x)}</li>`).join('')}</ul>${section.important_terms?.length?`<h4>Important terms</h4><ul>${section.important_terms.map(x=>`<li>${esc(x)}</li>`).join('')}</ul>`:''}${section.review_questions?.length?`<h4>Check your understanding</h4><ol>${section.review_questions.map(x=>`<li>${esc(x)}</li>`).join('')}</ol>`:''}</section>`).join(''):
+      materials.length?`<div class="card">Materials are available, but no AI topic breakdown has been generated yet. Open the course materials to view the extracted document.</div>`:'<div class="card">No study guide has been uploaded for this topic yet.</div>');
+  }catch(err){main.innerHTML=pageTitle(topic.title,'Topic materials')+`<div class="card bad">${esc(err.message)}</div>`;}
+}
+
+async function openSharedMaterial(id){
+  const main=$('main'); main.innerHTML=pageTitle('Study material','Loading extracted content…');
+  try{const m=await api('/api/course-materials/'+id);main.innerHTML=pageTitle(m.filename,'Extracted study material and AI-generated topic guide.')+
+    `<div class="card"><button class="btn" onclick="openCourseMaterials(${Number(m.course_id)})">← Back to course</button><p><b>AI status:</b> ${esc(m.ai_status)}</p><h3>Key points</h3><ul>${(m.key_points||[]).map(x=>`<li>${esc(x)}</li>`).join('')}</ul>${(m.topic_sections||[]).map(t=>`<section><h3>${esc(t.topic_title||'Topic')}</h3><p>${esc(t.explanation||'')}</p><ul>${(t.key_points||[]).map(x=>`<li>${esc(x)}</li>`).join('')}</ul></section>`).join('')}<details><summary>View extracted source text</summary><pre style="white-space:pre-wrap;overflow-wrap:anywhere">${esc(m.text||'')}</pre></details></div>`;
+  }catch(err){main.innerHTML=pageTitle('Study material','')+`<div class="card bad">${esc(err.message)}</div>`;}
 }
 
 function filterCourses(value) {
@@ -1410,34 +1436,31 @@ async function progressPage(main) {
 
 function tutorPage(main) {
   if(!state.user)return authPage(main,'login');
-  let history=[];try{history=JSON.parse(localStorage.getItem(HUB_UI.tutorHistoryKey())||'[]');if(!Array.isArray(history))history=[];}catch{history=[];}
-  main.innerHTML=pageTitle('AI Study Tutor','Ask questions, clarify difficult concepts and strengthen your understanding.')+`
-    <div class="card"><div class="row" style="gap:8px;flex-wrap:wrap"><button class="btn" onclick="useTutorPrompt('Explain this concept step by step, using university-level Food Technology examples.')">Step-by-step explanation</button><button class="btn" onclick="useTutorPrompt('Give me a challenging university-level practice question and mark my attempt.')">Challenge me</button><button class="btn" onclick="useTutorPrompt('Explain the relevant equations, assumptions and units for this topic.')">Equations & units</button></div>
-      <div id="tutorThread" class="fth-tutor-thread" aria-live="polite">${history.map(m=>`<div class="fth-chat ${m.role==='user'?'user':'assistant'}"><b>${m.role==='user'?'You':'Tutor'}</b><div>${esc(m.text)}</div></div>`).join('')||'<div class="fth-empty">Your tutoring conversation will appear here. Ask a question to begin.</div>'}</div>
-      <form class="form" onsubmit="askTutor(event)"><textarea id="tutorQuestion" rows="4" placeholder="Ask your academic question…" required></textarea><div class="row" style="justify-content:space-between;gap:8px;flex-wrap:wrap"><span class="fth-muted">Be specific about the topic and what you find difficult.</span><button id="tutorSubmit" class="btn primary">Send question ↑</button></div></form>
-    </div>`;
+  let history=[];try{history=JSON.parse(localStorage.getItem(HUB_UI.tutorHistoryKey())||'[]');if(!Array.isArray(history))history=[];}catch{}
+  main.innerHTML=pageTitle('AI Study Tutor','An advanced tutor for any academic field, with optional grounding in departmental course materials.')+
+    `<div class="card"><div class="row" style="gap:8px;flex-wrap:wrap"><button class="btn" onclick="useTutorPrompt('Teach me this concept from first principles, then give a worked example.')">Teach from first principles</button><button class="btn" onclick="useTutorPrompt('Give me a challenging university-level problem, let me attempt it, and then mark my reasoning.')">Challenge me</button><button class="btn" onclick="useTutorPrompt('Explain the relevant equations, assumptions, derivation and units.')">Equations and derivations</button></div>
+    <label for="tutorCourseContext">Ground answer in a course (optional)</label><select id="tutorCourseContext" onchange="updateTutorTopics()"><option value="">General tutor — any subject</option>${state.courses.map(c=>`<option value="${Number(c.id)}">${esc(c.code)} — ${esc(c.title)}</option>`).join('')}</select>
+    <label for="tutorTopicContext">Topic (optional)</label><select id="tutorTopicContext"><option value="">All topics / no specific topic</option></select>
+    <div id="tutorThread" class="fth-tutor-thread" aria-live="polite">${history.map(m=>`<div class="fth-chat ${m.role==='user'?'user':'assistant'}"><b>${m.role==='user'?'You':'Tutor'}</b><div>${esc(m.text)}</div></div>`).join('')||'<div class="fth-empty">Ask about any subject: science, engineering, mathematics, computing, humanities, business, research or practical skills.</div>'}</div>
+    <form class="form" onsubmit="askTutor(event)"><textarea id="tutorQuestion" rows="4" placeholder="Ask your question…" required></textarea><div class="row" style="justify-content:space-between;gap:8px;flex-wrap:wrap"><span class="fth-muted">The tutor uses AI and can refer to uploaded course materials when selected.</span><button id="tutorSubmit" class="btn primary">Send question ↑</button></div></form></div>`;
 }
-
+function updateTutorTopics(){const cid=Number($('tutorCourseContext')?.value||0);const course=state.courses.find(c=>Number(c.id)===cid);const sel=$('tutorTopicContext');if(!sel)return;sel.innerHTML='<option value="">All topics / no specific topic</option>'+(course?.topics||[]).map(t=>`<option value="${Number(t.id)}">${esc(t.title)}</option>`).join('');}
 function useTutorPrompt(text) { const input=$('tutorQuestion'); if(input){input.value=text;input.focus();} }
-
 async function askTutor(e) {
-  e.preventDefault();
-  const input=$('tutorQuestion'),thread=$('tutorThread'),button=$('tutorSubmit');
-  if(!input||!thread)return;
+  e.preventDefault();const input=$('tutorQuestion'),thread=$('tutorThread'),button=$('tutorSubmit');if(!input||!thread)return;
   const message=input.value.trim();if(!message)return;
   let history=[];try{history=JSON.parse(localStorage.getItem(HUB_UI.tutorHistoryKey())||'[]');}catch{}
-  history.push({role:'user',text:message});
-  thread.innerHTML=history.map(m=>`<div class="fth-chat ${m.role==='user'?'user':'assistant'}"><b>${m.role==='user'?'You':'Tutor'}</b><div>${esc(m.text)}</div></div>`).join('')+'<div class="fth-chat assistant">Tutor is preparing a response…</div>';
+  const previous=history.slice(-10);history.push({role:'user',text:message});
+  thread.innerHTML=history.map(m=>`<div class="fth-chat ${m.role==='user'?'user':'assistant'}"><b>${m.role==='user'?'You':'Tutor'}</b><div>${esc(m.text)}</div></div>`).join('')+'<div class="fth-chat assistant">Tutor is analysing your question…</div>';
   input.value='';if(button)button.disabled=true;
   try{
-    const data=await api('/api/tutor',{method:'POST',body:{message}});
-    const answer=String(data?.answer??data?.response??data?.message??(typeof data==='string'?data:JSON.stringify(data)));
-    history.push({role:'assistant',text:answer});
+    const courseId=Number($('tutorCourseContext')?.value||0)||null,topicId=Number($('tutorTopicContext')?.value||0)||null;
+    const data=await api('/api/tutor',{method:'POST',body:{message,history:previous,course_id:courseId,topic_id:topicId}});
+    const answer=String(data?.answer??'No response was returned.');history.push({role:'assistant',text:answer});
     localStorage.setItem(HUB_UI.tutorHistoryKey(),JSON.stringify(history.slice(-40)));
     thread.innerHTML=history.map(m=>`<div class="fth-chat ${m.role==='user'?'user':'assistant'}"><b>${m.role==='user'?'You':'Tutor'}</b><div>${esc(m.text)}</div></div>`).join('');
-  }catch(err){
-    history.pop();thread.innerHTML=history.map(m=>`<div class="fth-chat ${m.role==='user'?'user':'assistant'}"><b>${m.role==='user'?'You':'Tutor'}</b><div>${esc(m.text)}</div></div>`).join('')+`<div class="card bad">${esc(err.message)}</div>`;
-  }finally{if(button)button.disabled=false;}
+  }catch(err){history.pop();thread.innerHTML=history.map(m=>`<div class="fth-chat ${m.role==='user'?'user':'assistant'}"><b>${m.role==='user'?'You':'Tutor'}</b><div>${esc(m.text)}</div></div>`).join('')+`<div class="card bad">${esc(err.message)}</div>`;}
+  finally{if(button)button.disabled=false;}
 }
 
 /* Initialise the advanced visual layer before the app's normal startup. */
@@ -1456,7 +1479,7 @@ Object.assign(window, {
   coursePanel, addCourse, addTopic,
   announcementPanel, postAnnouncement, deleteAnnouncement,
   resourcePanel, addResource, deleteResource, loadPage,
-  startApp, filterCourses, jumpMock, useTutorPrompt
+  startApp, filterCourses, jumpMock, useTutorPrompt, openCourseMaterials, openTopicMaterials, openSharedMaterial, updateTutorTopics, updateSharedMaterialTopics, clearCourseCatalogue, uploadSharedCourseMaterial
 });
 
 window.addEventListener('error', e => {
@@ -1467,7 +1490,7 @@ window.addEventListener('unhandledrejection', e => {
   console.error('FoodTech Hub promise error:', e.reason);
 });
 
-startApp();
+/* Startup is invoked after the V1.2 integration layer below. */
 
 
 /* ================================================================
@@ -1641,3 +1664,316 @@ progressPage=async function(main){
     <p class="fth-mini">These insights use locally recorded overall practice/mock scores. The current attempt tracker does not retain question-topic tags, so it cannot reliably identify weak topics yet. Topic-level analysis will require a question-bank and backend data upgrade.</p>`;
   main.appendChild(insight);
 };
+
+
+/* ================================================================
+   FOODTECH ACADEMIC HUB — V1.2 FRONTEND/BACKEND INTEGRATION
+   Account-synchronised planner, bookmarks, preferences, analytics,
+   achievements and personal study-material library.
+   ================================================================ */
+
+state.plannerTasks = [];
+state.serverBookmarks = [];
+state.serverPreferences = { theme: 'light', compact: false };
+state.serverAnalytics = null;
+state.serverAchievements = null;
+state.studyMaterials = [];
+state.featureLoadErrors = {};
+
+function fthFeatureError(key, error) {
+  state.featureLoadErrors[key] = error?.message || String(error || 'Unable to load data.');
+  console.warn(`FoodTech ${key}:`, error);
+}
+
+async function fthLoadAccountFeatures() {
+  if (!state.user || !token()) {
+    state.plannerTasks = [];
+    state.serverBookmarks = [];
+    state.serverAnalytics = null;
+    state.serverAchievements = null;
+    state.studyMaterials = [];
+    return;
+  }
+  const jobs = [
+    ['planner', '/api/planner', v => state.plannerTasks = Array.isArray(v) ? v : []],
+    ['bookmarks', '/api/bookmarks', v => state.serverBookmarks = Array.isArray(v) ? v : []],
+    ['preferences', '/api/preferences', v => state.serverPreferences = v || {theme:'light',compact:false}],
+    ['analytics', '/api/analytics', v => state.serverAnalytics = v || null],
+    ['achievements', '/api/achievements', v => state.serverAchievements = v || null],
+    ['materials', '/api/materials', v => state.studyMaterials = Array.isArray(v) ? v : []]
+  ];
+  await Promise.all(jobs.map(async ([key, path, assign]) => {
+    try { assign(await api(path)); delete state.featureLoadErrors[key]; }
+    catch (err) { fthFeatureError(key, err); }
+  }));
+  await fthMigrateLocalBookmarks();
+  await fthMigrateLocalPlanner();
+}
+
+async function fthMigrateLocalBookmarks() {
+  if (!state.user || !Array.isArray(state.serverBookmarks) || state.serverBookmarks.length) return;
+  const marker = `FTH_BOOKMARKS_MIGRATED_${state.user.id}`;
+  if (localStorage.getItem(marker)) return;
+  let old = [];
+  try { old = JSON.parse(localStorage.getItem(bookmarkKey()) || '[]'); } catch {}
+  if (!Array.isArray(old) || !old.length) { localStorage.setItem(marker, '1'); return; }
+  let complete = true;
+  for (const item of old) {
+    if (!item?.url || !/^https?:\/\//i.test(item.url)) continue;
+    try { await api('/api/bookmarks', {method:'POST', body:{title:item.title || 'Saved resource', url:item.url, description:item.description || ''}}); }
+    catch (err) { complete = false; fthFeatureError('bookmark migration', err); }
+  }
+  if (complete) {
+    localStorage.setItem(marker, '1');
+    try { state.serverBookmarks = await api('/api/bookmarks'); } catch {}
+  }
+}
+
+async function fthMigrateLocalPlanner() {
+  if (!state.user || !Array.isArray(state.plannerTasks) || state.plannerTasks.length) return;
+  const marker = `FTH_PLANNER_MIGRATED_${state.user.id}`;
+  if (localStorage.getItem(marker)) return;
+  const old = FTH_PERSONAL.read('PLANNER', []);
+  if (!Array.isArray(old) || !old.length) { localStorage.setItem(marker, '1'); return; }
+  let complete = true;
+  for (const item of old) {
+    if (!item?.title || !/^\d{4}-\d{2}-\d{2}$/.test(item.date || '')) continue;
+    try {
+      const created = await api('/api/planner', {method:'POST', body:{title:item.title, date:item.date, minutes:Math.max(5, Number(item.minutes) || 30)}});
+      if (item.done && created?.id) await api(`/api/planner/${created.id}?done=true`, {method:'PATCH'});
+    } catch (err) { complete = false; fthFeatureError('planner migration', err); }
+  }
+  if (complete) {
+    localStorage.setItem(marker, '1');
+    try { state.plannerTasks = await api('/api/planner'); } catch {}
+  }
+}
+
+function fthApplyPreferences() {
+  const p = state.serverPreferences || {};
+  const dark = p.theme === 'dark';
+  document.body.classList.toggle('fth-dark', dark);
+  document.body.classList.toggle('fth-compact', !!p.compact);
+}
+
+async function fthSavePreferences(next) {
+  if (!state.user) { notify('Sign in to synchronise your preferences.'); return false; }
+  const value = {
+    theme: next.theme || state.serverPreferences.theme || 'light',
+    compact: typeof next.compact === 'boolean' ? next.compact : !!state.serverPreferences.compact
+  };
+  try {
+    const saved = await api('/api/preferences', {method:'PUT', body:value});
+    state.serverPreferences = {theme:saved.theme || value.theme, compact:!!saved.compact};
+    fthApplyPreferences();
+    notify('Preferences synchronised to your account.', true);
+    return true;
+  } catch (err) { notify(`Could not save preferences: ${err.message}`); return false; }
+}
+
+/* Server-backed bookmarks */
+getBookmarks = function() { return Array.isArray(state.serverBookmarks) ? state.serverBookmarks : []; };
+isBookmarked = function(resource) {
+  const url = String(resource?.url || resource?.link || '');
+  return getBookmarks().some(item => item.url === url || (resource?.id != null && String(item.resource_id) === String(resource.id)));
+};
+toggleBookmark = async function(index) {
+  if (!state.user) { notify('Sign in to save bookmarks to your account.'); return authPage($('main'), 'login'); }
+  const resource = state.resources[index]; if (!resource) return;
+  const url = String(resource.url || resource.link || '');
+  const existing = getBookmarks().find(item => item.url === url || (resource.id != null && String(item.resource_id) === String(resource.id)));
+  try {
+    if (existing) {
+      await api(`/api/bookmarks/${existing.id}`, {method:'DELETE'});
+      notify('Bookmark removed.');
+    } else {
+      if (!/^https?:\/\//i.test(url)) { notify('This resource does not have a valid web link to save.'); return; }
+      await api('/api/bookmarks', {method:'POST', body:{title:resource.title || resource.name || 'Resource', url, description:resource.description || ''}});
+      notify('Bookmark saved to your account.', true);
+    }
+    state.serverBookmarks = await api('/api/bookmarks');
+    if (state.page === 'resources') resourcesPage($('main'));
+    if (state.page === 'bookmarks') bookmarksPage($('main'));
+  } catch (err) { notify(`Bookmark update failed: ${err.message}`); }
+};
+
+bookmarksPage = function(main) {
+  if (!state.user) return authPage(main, 'login');
+  const saved = getBookmarks();
+  main.innerHTML = pageTitle('Saved Resources', 'Your bookmarks are linked to your student account and available across devices.') + `
+    <section class="card"><div class="row" style="justify-content:space-between;gap:10px;flex-wrap:wrap"><h3>My saved resources</h3><button class="btn" onclick="fthRefreshBookmarks()">Refresh</button></div>
+    ${saved.length ? `<div class="grid">${saved.map(r => `<article class="card"><h3>${esc(r.title)}</h3><p>${esc(r.description || '')}</p><div class="row" style="gap:8px;flex-wrap:wrap"><a class="btn primary" href="${esc(r.url)}" target="_blank" rel="noopener noreferrer">Open resource</a><button class="btn" onclick="fthRemoveServerBookmark(${Number(r.id)})">Remove</button></div></article>`).join('')}</div>` : '<p>You have not saved any resources yet. Open the Resources page and select ☆ Save.</p>'}</section>`;
+};
+async function fthRefreshBookmarks() { try { state.serverBookmarks = await api('/api/bookmarks'); bookmarksPage($('main')); } catch(e) { notify(e.message); } }
+async function fthRemoveServerBookmark(id) {
+  try { await api(`/api/bookmarks/${id}`, {method:'DELETE'}); state.serverBookmarks = await api('/api/bookmarks'); bookmarksPage($('main')); notify('Bookmark removed.'); }
+  catch(e) { notify(`Could not remove bookmark: ${e.message}`); }
+}
+
+/* Server-backed study planner */
+studyPlannerPage = function(main) {
+  if (!state.user) return authPage(main, 'login');
+  const tasks = Array.isArray(state.plannerTasks) ? state.plannerTasks : [];
+  const today = new Date().toISOString().slice(0,10);
+  const sorted = tasks.slice().sort((a,b) => String(a.date).localeCompare(String(b.date)));
+  main.innerHTML = pageTitle('Study Planner', 'Plan your study sessions and keep them synchronised with your account.') + `
+    <section class="card"><h3>Add a study task</h3><form class="form" onsubmit="fthAddTask(event)">
+      <label for="fthTaskTitle">Task or topic</label><input id="fthTaskTitle" maxlength="180" required placeholder="e.g. Revise heat transfer mechanisms">
+      <div class="fth-personal-grid"><div><label for="fthTaskDate">Target date</label><input id="fthTaskDate" type="date" min="${today}" value="${today}" required></div><div><label for="fthTaskDuration">Planned minutes</label><input id="fthTaskDuration" type="number" min="5" max="1440" value="60" required></div></div>
+      <button class="btn primary" id="fthAddTaskButton">Add to planner</button></form></section>
+    <section class="card"><div class="row" style="justify-content:space-between;flex-wrap:wrap"><h3>My study tasks</h3><span class="fth-pill">${tasks.filter(t=>!t.done).length} pending · ${tasks.filter(t=>t.done).length} completed</span></div>
+    ${sorted.length ? sorted.map(t => `<div class="fth-task ${t.done?'done':''}"><input type="checkbox" ${t.done?'checked':''} aria-label="Mark ${esc(t.title)} complete" onchange="fthToggleTask(${Number(t.id)},this.checked)"><div style="flex:1;min-width:0"><b class="fth-task-title">${esc(t.title)}</b><div class="fth-mini">${esc(FTH_PERSONAL.date(t.date))} · ${Number(t.minutes)} minutes</div></div><button class="btn" onclick="fthDeleteTask(${Number(t.id)})">Delete</button></div>`).join('') : '<p class="fth-mini">Your planner is empty. Add your first study task above.</p>'}</section>
+    <p class="fth-mini">Tasks are stored on the Hub server and synchronised to your signed-in account.</p>`;
+};
+fthAddTask = async function(e) {
+  e.preventDefault(); if (!state.user) return notify('Please sign in first.');
+  const title=$('fthTaskTitle')?.value.trim(), date=$('fthTaskDate')?.value, minutes=Number($('fthTaskDuration')?.value);
+  if (!title || !date || !Number.isFinite(minutes) || minutes<5) return notify('Enter a task, a valid date and at least five minutes.');
+  const button=$('fthAddTaskButton'); if(button)button.disabled=true;
+  try { await api('/api/planner',{method:'POST',body:{title,date,minutes}}); state.plannerTasks=await api('/api/planner'); studyPlannerPage($('main')); notify('Study task saved to your account.',true); }
+  catch(err){notify(`Could not add task: ${err.message}`);if(button)button.disabled=false;}
+};
+fthToggleTask = async function(id,done) {
+  try { await api(`/api/planner/${id}?done=${done?'true':'false'}`,{method:'PATCH'}); state.plannerTasks=await api('/api/planner'); studyPlannerPage($('main')); }
+  catch(err){notify(`Could not update task: ${err.message}`);studyPlannerPage($('main'));}
+};
+fthDeleteTask = async function(id) {
+  if (!confirm('Delete this study task?')) return;
+  try { await api(`/api/planner/${id}`,{method:'DELETE'}); state.plannerTasks=await api('/api/planner'); studyPlannerPage($('main')); notify('Study task deleted.'); }
+  catch(err){notify(`Could not delete task: ${err.message}`);}
+};
+
+/* Server-backed achievements */
+achievementsPage = function(main) {
+  if (!state.user) return authPage(main, 'login');
+  const data=state.serverAchievements || {xp:0,streak:0,badges:[],unlocked:0};
+  const icons={first_session:'🌱',five_sessions:'📚',high_score:'🎯',streak3:'🗓️',xp500:'⭐'};
+  const descriptions={first_session:'Complete your first recorded mock examination.',five_sessions:'Complete five recorded learning sessions.',high_score:'Record a score of at least 80%.',streak3:'Study on three consecutive days.',xp500:'Earn at least 500 learning XP.'};
+  const badges=Array.isArray(data.badges)?data.badges:[];
+  main.innerHTML=pageTitle('Achievements & Streaks','Milestones calculated from learning activity recorded on the Hub server.')+`
+    <section class="fth-stat-grid"><div class="fth-stat"><span>Learning XP</span><strong>${Number(data.xp)||0}</strong></div><div class="fth-stat"><span>Current streak</span><strong>${Number(data.streak)||0} day(s)</strong></div><div class="fth-stat"><span>Unlocked badges</span><strong>${Number(data.unlocked)||0}/${badges.length}</strong></div><div class="fth-stat"><span>Recorded sessions</span><strong>${Number(state.serverAnalytics?.total_attempts)||0}</strong></div></section>
+    <section class="card"><h3>Milestone collection</h3><div class="fth-badge-grid">${badges.map(b=>`<article class="fth-achievement ${b.unlocked?'':'locked'}"><div class="emoji">${icons[b.id]||'🏅'}</div><b>${esc(b.title||'Achievement')}</b><p class="fth-mini">${esc(descriptions[b.id]||'Keep learning to unlock this milestone.')}</p><span class="fth-pill">${b.unlocked?'Unlocked':'Not yet unlocked'}</span></article>`).join('')}</div></section>
+    <p class="fth-mini">XP and badges are motivational measures, not official academic scores or departmental rankings.</p>`;
+};
+
+/* Server-backed analytics and topic-level performance */
+progressPage = async function(main) {
+  if (!state.user) return authPage(main,'login');
+  main.innerHTML=pageTitle('Performance Centre','Loading your account-level learning analytics…')+'<div class="card">Please wait…</div>';
+  let analytics=state.serverAnalytics, progress=null, error='';
+  try { [analytics,progress]=await Promise.all([api('/api/analytics'),api('/api/progress')]); state.serverAnalytics=analytics; }
+  catch(err) { error=err.message; }
+  const attempts=Array.isArray(progress?.attempts)?progress.attempts:(Array.isArray(analytics?.history)?analytics.history:[]);
+  const topics=Array.isArray(analytics?.topic_performance)?analytics.topic_performance:[];
+  const weak=Array.isArray(analytics?.weak_topics)?analytics.weak_topics:[];
+  const history=attempts.slice().reverse().slice(0,15);
+  main.innerHTML=pageTitle('Performance Centre','Review server-recorded scores, learning trends and topic-level strengths.')+`
+    ${error?`<div class="card bad">Some analytics could not be refreshed: ${esc(error)}</div>`:''}
+    <section class="fth-stat-grid"><div class="fth-stat"><span>Recorded attempts</span><strong>${Number(analytics?.total_attempts)||0}</strong></div><div class="fth-stat"><span>Average score</span><strong>${Number(analytics?.average)||0}%</strong></div><div class="fth-stat"><span>Best score</span><strong>${Number(analytics?.best_score)||0}%</strong></div><div class="fth-stat"><span>Topics analysed</span><strong>${topics.length}</strong></div></section>
+    <section class="card"><h3>Topics to strengthen</h3>${weak.length?`<div style="overflow:auto"><table><thead><tr><th>Topic</th><th>Questions attempted</th><th>Correct</th><th>Accuracy</th></tr></thead><tbody>${weak.map(t=>`<tr><td>${esc(t.topic)}</td><td>${Number(t.attempted)||0}</td><td>${Number(t.correct)||0}</td><td>${Number(t.accuracy)||0}%</td></tr>`).join('')}</tbody></table></div>`:'<p>There is not enough topic-tagged attempt data yet. Complete more server-recorded learning activities to build this analysis.</p>'}</section>
+    <section class="card"><h3>Topic performance</h3>${topics.length?`<div style="overflow:auto"><table><thead><tr><th>Topic</th><th>Attempted</th><th>Correct</th><th>Accuracy</th></tr></thead><tbody>${topics.map(t=>`<tr><td>${esc(t.topic)}</td><td>${Number(t.attempted)||0}</td><td>${Number(t.correct)||0}</td><td>${Number(t.accuracy)||0}%</td></tr>`).join('')}</tbody></table></div>`:'<p>No topic-level records available yet.</p>'}</section>
+    <section class="card"><h3>Recent server-recorded attempts</h3>${history.length?`<div style="overflow:auto"><table><thead><tr><th>Date</th><th>Score</th><th>Percentage</th></tr></thead><tbody>${history.map(a=>`<tr><td>${esc(a.created_at||a.date||'')}</td><td>${esc(a.score??'—')} / ${esc(a.total??'—')}</td><td>${Number(a.percentage)||0}%</td></tr>`).join('')}</tbody></table></div>`:'<p>No server-recorded attempts yet. Complete a mock examination to begin building your analytics.</p>'}</section>`;
+};
+
+/* Study materials: upload and manage personal PDF/DOCX/PPTX files */
+async function fthLoadMaterials() { state.studyMaterials=await api('/api/materials'); return state.studyMaterials; }
+function materialsPanelHtml() {
+  const courses=Array.isArray(state.courses)?state.courses:[];
+  const rows=Array.isArray(state.studyMaterials)?state.studyMaterials:[];
+  return `<section class="card"><h3>My uploaded study materials</h3><p class="fth-mini">Upload PDF, DOCX or PPTX notes (maximum 12 MB each). The Hub extracts text so you can retrieve and work with your materials later.</p>
+    <form class="form" onsubmit="fthUploadMaterial(event)"><label for="fthMaterialFile">Choose a document</label><input id="fthMaterialFile" type="file" accept=".pdf,.docx,.pptx,application/pdf,application/vnd.openxmlformats-officedocument.wordprocessingml.document,application/vnd.openxmlformats-officedocument.presentationml.presentation" required>
+    <label for="fthMaterialCourse">Related course (optional)</label><select id="fthMaterialCourse"><option value="">No course selected</option>${courses.map(c=>`<option value="${Number(c.id)}">${esc(c.code)} — ${esc(c.title)}</option>`).join('')}</select><button class="btn primary" id="fthMaterialUploadButton">Upload material</button></form>
+    <div id="fthMaterialList">${rows.length?rows.map(m=>`<article class="fth-task"><div style="flex:1;min-width:0"><b>${esc(m.filename)}</b><div class="fth-mini">${Number(m.characters_extracted)||0} extracted characters · ${esc(m.created_at||'')}</div></div><button class="btn" onclick="fthReadMaterial(${Number(m.id)})">Read</button><button class="btn" onclick="fthDeleteMaterial(${Number(m.id)})">Delete</button></article>`).join(''):'<p class="fth-mini">No study materials uploaded yet.</p>'}</div><div id="fthMaterialPreview"></div></section>`;
+}
+async function resourcesPageV12(main) {
+  const q=state.resourceQuery.toLowerCase().trim();
+  const filtered=state.resources.map((r,index)=>({r,index})).filter(({r})=>`${r.title||r.name||''} ${r.description||''}`.toLowerCase().includes(q));
+  main.innerHTML=pageTitle('Study Resources','Explore departmental resources and manage your personal study library.')+`
+    <section class="card"><input id="resourceSearch" type="search" value="${esc(state.resourceQuery)}" placeholder="Search by title or description" oninput="searchResources(this.value)"><p class="muted">${filtered.length} of ${state.resources.length} departmental resource(s)</p></section>
+    <div class="grid">${filtered.length?filtered.map(({r,index})=>`<article class="card"><h3>${esc(r.title||r.name||'Resource')}</h3><p>${esc(r.description||'')}</p><div class="row" style="gap:8px;flex-wrap:wrap">${r.url||r.link?`<a class="btn primary" href="${esc(r.url||r.link)}" target="_blank" rel="noopener noreferrer">Open Resource</a>`:'<span class="muted">No link provided</span>'}<button class="btn" onclick="toggleBookmark(${index})">${isBookmarked(r)?'★ Saved':'☆ Save'}</button></div></article>`).join(''):'<div class="card">No matching resources found.</div>'}</div>
+    ${state.user?materialsPanelHtml():`<section class="card"><p>Sign in to upload and manage your personal study materials.</p></section>`}`;
+}
+resourcesPage = function(main) { return resourcesPageV12(main); };
+async function fthUploadMaterial(e) {
+  e.preventDefault(); if(!state.user)return notify('Please sign in first.');
+  const input=$('fthMaterialFile'), file=input?.files?.[0]; if(!file)return notify('Choose a document first.');
+  if(file.size>12*1024*1024)return notify('The selected file exceeds the 12 MB limit.');
+  const button=$('fthMaterialUploadButton'); if(button){button.disabled=true;button.textContent='Uploading…';}
+  const form=new FormData();form.append('file',file);
+  const course=$('fthMaterialCourse')?.value;if(course)form.append('course_id',course);
+  try {
+    const result=await api('/api/materials/upload',{method:'POST',body:form});
+    state.studyMaterials=await fthLoadMaterials();
+    resourcesPage($('main'));
+    notify(`Uploaded ${result.filename||file.name}. ${Number(result.characters_extracted)||0} characters extracted.`,true);
+  } catch(err) { notify(`Upload failed: ${err.message}`);if(button){button.disabled=false;button.textContent='Upload material';} }
+}
+async function fthReadMaterial(id) {
+  const preview=$('fthMaterialPreview');if(preview)preview.innerHTML='<div class="card">Loading document text…</div>';
+  try {
+    const data=await api(`/api/materials/${id}`);
+    const target=$('fthMaterialPreview');if(target)target.innerHTML=`<section class="card"><div class="row" style="justify-content:space-between;gap:8px"><h3>${esc(data.filename||'Study material')}</h3><button class="btn" onclick="document.getElementById('fthMaterialPreview').innerHTML=''">Close</button></div><pre style="white-space:pre-wrap;overflow-wrap:anywhere;max-height:520px;overflow:auto">${esc(data.text||'No extractable text was found in this document.')}</pre></section>`;
+  } catch(err) { if(preview)preview.innerHTML=`<div class="card bad">${esc(err.message)}</div>`; }
+}
+async function fthDeleteMaterial(id) {
+  if(!confirm('Delete this uploaded study material?'))return;
+  try { await api(`/api/materials/${id}`,{method:'DELETE'});state.studyMaterials=await fthLoadMaterials();resourcesPage($('main'));notify('Study material deleted.'); }
+  catch(err){notify(`Could not delete material: ${err.message}`);}
+}
+
+/* Settings page now reads and writes the server preference record. */
+settingsPage = function(main) {
+  if(!state.user)return authPage(main,'login');
+  const p=state.serverPreferences||{theme:'light',compact:false};
+  main.innerHTML=pageTitle('Personalisation Settings','Your appearance preferences are saved to your student account.')+`
+    <section class="card"><h3>Appearance</h3>
+      <div class="fth-settings-row"><div><b>Dark theme</b><div class="fth-mini">Use a darker interface for low-light study.</div></div><input type="checkbox" ${p.theme==='dark'?'checked':''} onchange="fthSetTheme(this.checked)" aria-label="Enable dark theme"></div>
+      <div class="fth-settings-row"><div><b>Compact layout</b><div class="fth-mini">Reduce spacing between dashboard elements.</div></div><input type="checkbox" ${p.compact?'checked':''} onchange="fthSetCompact(this.checked)" aria-label="Enable compact layout"></div>
+    </section><section class="card"><h3>Data and privacy</h3><p class="fth-mini">Planner tasks, bookmarks and appearance preferences are synchronised to your signed-in account. Study materials are private to your account. Tutor conversation history remains stored locally in this browser.</p><button class="btn" onclick="go('home')">Return to dashboard</button></section>`;
+};
+fthSetTheme = async function(enabled) { await fthSavePreferences({theme:enabled?'dark':'light'}); if(state.page==='settings')settingsPage($('main')); };
+fthSetCompact = async function(enabled) { await fthSavePreferences({compact:!!enabled}); if(state.page==='settings')settingsPage($('main')); };
+
+/* Re-run startup with account features loaded after authentication. */
+startApp = async function() {
+  const app=$('app');if(!app)return;
+  app.innerHTML='<div class="loading">Connecting to FoodTech Academic Hub…</div>';
+  await boot();
+  if(state.user) {
+    await fthLoadAccountFeatures();
+    fthApplyPreferences();
+  } else {
+    document.body.classList.remove('fth-dark','fth-compact');
+  }
+  await go('home');
+  if(state.lastBootstrapError)notify('The hub opened, but course data could not load. Use Refresh or try again shortly.');
+};
+
+/* After login/register, refresh account-linked data before showing dashboard. */
+const fthLoginOriginal = login;
+login = async function(e) {
+  await fthLoginOriginal(e);
+  if(state.user && token()) { await fthLoadAccountFeatures();fthApplyPreferences();if(state.page==='home')await go('home'); }
+};
+const fthRegisterOriginal = register;
+register = async function(e) {
+  await fthRegisterOriginal(e);
+  if(state.user && token()) { await fthLoadAccountFeatures();fthApplyPreferences();if(state.page==='home')await go('home'); }
+};
+const fthLogoutOriginal = logout;
+logout = function() {
+  fthLogoutOriginal();
+  state.plannerTasks=[];state.serverBookmarks=[];state.serverAnalytics=null;state.serverAchievements=null;state.studyMaterials=[];
+  state.serverPreferences={theme:'light',compact:false};
+  document.body.classList.remove('fth-dark','fth-compact');
+};
+
+Object.assign(window, {
+  startApp, go, login, register, logout,
+  fthAddTask, fthToggleTask, fthDeleteTask, fthSetTheme, fthSetCompact,
+  fthRefreshBookmarks, fthRemoveServerBookmark,
+  fthUploadMaterial, fthReadMaterial, fthDeleteMaterial
+});
+
+/* Rebind the app's primary startup after all V1.2 overrides are installed. */
+startApp();
