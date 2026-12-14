@@ -2,7 +2,8 @@
    Complete replacement frontend — V1.3 AI tutor and course-material learning system.
    Backend: Render V1.1 API
 */
-const API = 'https://food-technology-academic-hub-1-0-2.onrender.com';
+// Set window.FTH_API_URL before loading this file when deploying to another backend.
+const API = String(window.FTH_API_URL || 'https://food-technology-academic-hub-1-0-2.onrender.com').replace(/\/+$/, '');
 
 const $ = id => document.getElementById(id);
 const esc = v => String(v ?? '').replace(/[&<>"']/g, c => ({
