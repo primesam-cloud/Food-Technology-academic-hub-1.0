@@ -2,7 +2,7 @@ import os, csv, io, random, secrets, json, re, hashlib, urllib.request, urllib.e
 from datetime import datetime, timedelta, timezone
 from typing import Optional
 
-from fastapi import FastAPI, Depends, HTTPException, UploadFile, File, Query
+from fastapi import FastAPI, Depends, HTTPException, UploadFile, File, Form, Query
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, EmailStr, Field
 from sqlalchemy import create_engine, String, Text, Integer, Boolean, DateTime, ForeignKey, Float, func, text
@@ -123,6 +123,17 @@ class CourseMaterial(Base):
     ai_status: Mapped[str] = mapped_column(String(40), default="extracted")
     content_hash: Mapped[str] = mapped_column(String(64), default="")
     uploaded_by: Mapped[int] = mapped_column(ForeignKey("users.id", ondelete="SET NULL"), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=lambda: datetime.now(timezone.utc))
+
+
+class PersonalMaterial(Base):
+    __tablename__ = "personal_materials"
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    user_id: Mapped[int] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"), index=True)
+    course_id: Mapped[Optional[int]] = mapped_column(ForeignKey("courses.id", ondelete="SET NULL"), nullable=True, index=True)
+    filename: Mapped[str] = mapped_column(String(255))
+    file_type: Mapped[str] = mapped_column(String(20))
+    text: Mapped[str] = mapped_column(Text, default="")
     created_at: Mapped[datetime] = mapped_column(DateTime, default=lambda: datetime.now(timezone.utc))
 
 Base.metadata.create_all(engine)
@@ -797,6 +808,88 @@ def delete_course_material(material_id: int, db: Session = Depends(db), u: User 
     material = db.get(CourseMaterial, material_id)
     if not material:
         raise HTTPException(404, "Course material not found")
+    db.delete(material)
+    db.commit()
+    return {"ok": True}
+
+
+# Personal study materials: each student can access only their own uploaded documents.
+def personal_material_dict(material: PersonalMaterial, include_text: bool = False):
+    data = {
+        "id": material.id,
+        "course_id": material.course_id,
+        "filename": material.filename,
+        "file_type": material.file_type,
+        "characters_extracted": len(material.text or ""),
+        "created_at": material.created_at.isoformat() if material.created_at else None,
+    }
+    if include_text:
+        data["text"] = material.text
+    return data
+
+
+@app.get("/api/materials")
+def list_personal_materials(db: Session = Depends(db), u: User = Depends(auth_user)):
+    rows = (
+        db.query(PersonalMaterial)
+        .filter(PersonalMaterial.user_id == u.id)
+        .order_by(PersonalMaterial.created_at.desc())
+        .all()
+    )
+    return [personal_material_dict(item) for item in rows]
+
+
+@app.post("/api/materials/upload")
+async def upload_personal_material(
+    file: UploadFile = File(...),
+    course_id: Optional[int] = Form(None),
+    db: Session = Depends(db),
+    u: User = Depends(auth_user),
+):
+    filename = os.path.basename(file.filename or "study-material")
+    content = await file.read()
+    if not content:
+        raise HTTPException(400, "The uploaded file is empty")
+    if len(content) > 12 * 1024 * 1024:
+        raise HTTPException(413, "Maximum personal material size is 12 MB")
+    if course_id is not None and not db.get(Course, course_id):
+        raise HTTPException(404, "Selected course not found")
+
+    extracted, ext = extract_document_text(filename, content)
+    material = PersonalMaterial(
+        user_id=u.id,
+        course_id=course_id,
+        filename=filename,
+        file_type=ext,
+        text=extracted,
+    )
+    db.add(material)
+    db.commit()
+    db.refresh(material)
+    return personal_material_dict(material)
+
+
+@app.get("/api/materials/{material_id}")
+def get_personal_material(material_id: int, db: Session = Depends(db), u: User = Depends(auth_user)):
+    material = (
+        db.query(PersonalMaterial)
+        .filter(PersonalMaterial.id == material_id, PersonalMaterial.user_id == u.id)
+        .first()
+    )
+    if not material:
+        raise HTTPException(404, "Study material not found")
+    return personal_material_dict(material, include_text=True)
+
+
+@app.delete("/api/materials/{material_id}")
+def delete_personal_material(material_id: int, db: Session = Depends(db), u: User = Depends(auth_user)):
+    material = (
+        db.query(PersonalMaterial)
+        .filter(PersonalMaterial.id == material_id, PersonalMaterial.user_id == u.id)
+        .first()
+    )
+    if not material:
+        raise HTTPException(404, "Study material not found")
     db.delete(material)
     db.commit()
     return {"ok": True}
