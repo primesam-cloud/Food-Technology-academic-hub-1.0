@@ -125,49 +125,13 @@ class CourseMaterial(Base):
     uploaded_by: Mapped[int] = mapped_column(ForeignKey("users.id", ondelete="SET NULL"), nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime, default=lambda: datetime.now(timezone.utc))
 
-class PlannerTask(Base):
-    __tablename__ = "planner_tasks"
-    id: Mapped[int] = mapped_column(Integer, primary_key=True)
-    user_id: Mapped[int] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"), index=True)
-    title: Mapped[str] = mapped_column(String(180))
-    task_date: Mapped[str] = mapped_column(String(10))
-    minutes: Mapped[int] = mapped_column(Integer, default=60)
-    done: Mapped[bool] = mapped_column(Boolean, default=False)
-    created_at: Mapped[datetime] = mapped_column(DateTime, default=lambda: datetime.now(timezone.utc))
-
-class UserBookmark(Base):
-    __tablename__ = "user_bookmarks"
-    id: Mapped[int] = mapped_column(Integer, primary_key=True)
-    user_id: Mapped[int] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"), index=True)
-    title: Mapped[str] = mapped_column(String(200))
-    url: Mapped[str] = mapped_column(Text)
-    description: Mapped[str] = mapped_column(Text, default="")
-    created_at: Mapped[datetime] = mapped_column(DateTime, default=lambda: datetime.now(timezone.utc))
-
-class UserPreference(Base):
-    __tablename__ = "user_preferences"
-    id: Mapped[int] = mapped_column(Integer, primary_key=True)
-    user_id: Mapped[int] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"), unique=True, index=True)
-    theme: Mapped[str] = mapped_column(String(10), default="light")
-    compact: Mapped[bool] = mapped_column(Boolean, default=False)
-
-class PersonalMaterial(Base):
-    __tablename__ = "personal_materials"
-    id: Mapped[int] = mapped_column(Integer, primary_key=True)
-    user_id: Mapped[int] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"), index=True)
-    filename: Mapped[str] = mapped_column(String(255))
-    file_type: Mapped[str] = mapped_column(String(20))
-    text: Mapped[str] = mapped_column(Text, default="")
-    created_at: Mapped[datetime] = mapped_column(DateTime, default=lambda: datetime.now(timezone.utc))
-
 Base.metadata.create_all(engine)
 pwd = CryptContext(schemes=["bcrypt"], deprecated="auto")
-JWT_SECRET = os.getenv("JWT_SECRET")
-if not JWT_SECRET or len(JWT_SECRET) < 32:
-    raise RuntimeError("Set JWT_SECRET to a persistent random value of at least 32 characters in the deployment environment.")
+JWT_SECRET = os.getenv("JWT_SECRET", secrets.token_urlsafe(32))
 JWT_ALG = "HS256"
 
-app = FastAPI(title="FoodTech Academic Hub V3", version="3.0.0")
+APP_VERSION = "3.2.0"
+app = FastAPI(title="FoodTech Academic Hub V3", version=APP_VERSION)
 origins = [x.strip() for x in os.getenv("FRONTEND_ORIGIN", "*").split(",") if x.strip()]
 allow_credentials = "*" not in origins
 app.add_middleware(
@@ -243,7 +207,7 @@ class ResourceIn(BaseModel): title:str; url:str; description:str=""
 def health(db: Session = Depends(db)):
     try:
         db.execute(text("SELECT 1"))
-        return {"status": "ok", "version": "3.2.0", "database": "connected"}
+        return {"status": "ok", "version": app.version, "database": "connected"}
     except Exception as exc:
         print(f"Health check database error: {type(exc).__name__}: {exc}")
         raise HTTPException(status_code=503, detail="Database unavailable")
@@ -298,36 +262,18 @@ def mock_generate(x:MockIn,db:Session=Depends(db),u:User=Depends(auth_user)):
 
 @app.post("/api/mock/submit")
 def mock_submit(x:SubmitIn,db:Session=Depends(db),u:User=Depends(auth_user)):
-    if not x.answers:
-        raise HTTPException(400, "Submit at least one answer.")
-    if len(x.answers) > 100:
-        raise HTTPException(400, "A mock submission cannot contain more than 100 answers.")
-    try:
-        ids = [int(k) for k in x.answers.keys()]
-    except (TypeError, ValueError):
-        raise HTTPException(400, "Invalid question identifier in submission.")
-    if len(set(ids)) != len(ids) or any(qid <= 0 for qid in ids):
-        raise HTTPException(400, "Duplicate or invalid question identifier.")
-    if any(not isinstance(v, int) or v not in (0, 1, 2, 3) for v in x.answers.values()):
-        raise HTTPException(400, "Each selected answer must be between 0 and 3.")
-    qs = db.query(Question).filter(Question.id.in_(ids), Question.is_active == True).all()
-    by = {q.id: q for q in qs}
-    if len(by) != len(ids):
-        raise HTTPException(400, "One or more submitted questions no longer exist or are inactive.")
-    total, correct, details = len(ids), 0, []
+    ids=[int(k) for k in x.answers.keys()]; qs=db.query(Question).filter(Question.id.in_(ids)).all(); by={q.id:q for q in qs}
+    total=len(ids); correct=0; details=[]
     for qid in ids:
-        q = by[qid]
-        selected = x.answers[str(qid)]
-        ok = selected == q.correct_answer
-        correct += int(ok)
-        details.append({"id":q.id,"selected":selected,"correct_answer":q.correct_answer,"is_correct":ok,"explanation":q.explanation})
-    pct = round(correct / total * 100, 2)
-    a = Attempt(user_id=u.id,kind="mock",course_id=x.course_id,score=correct,total=total,percentage=pct,duration_seconds=max(0, x.duration_seconds))
+        q=by.get(qid); selected=x.answers[str(qid)] if str(qid) in x.answers else -1
+        ok=bool(q and selected==q.correct_answer)
+        correct+=int(ok)
+        if q: details.append({"id":q.id,"selected":selected,"correct_answer":q.correct_answer,"is_correct":ok,"explanation":q.explanation})
+    pct=round((correct/total*100),2) if total else 0
+    a=Attempt(user_id=u.id,kind="mock",course_id=x.course_id,score=correct,total=total,percentage=pct,duration_seconds=x.duration_seconds)
     db.add(a); db.flush()
-    for d in details:
-        db.add(AttemptAnswer(attempt_id=a.id,question_id=d["id"],selected_answer=d["selected"],is_correct=d["is_correct"]))
-    db.commit()
-    return {"attempt_id":a.id,"score":correct,"total":total,"percentage":pct,"details":details}
+    for d in details: db.add(AttemptAnswer(attempt_id=a.id,question_id=d["id"],selected_answer=d["selected"],is_correct=d["is_correct"]))
+    db.commit(); return {"attempt_id":a.id,"score":correct,"total":total,"percentage":pct,"details":details}
 
 @app.get("/api/progress")
 @app.get("/api/progress/analytics")
@@ -874,141 +820,3 @@ def del_resource(rid:int,db:Session=Depends(db),u:User=Depends(admin_only)):
     r=db.get(Resource,rid)
     if not r: raise HTTPException(404,"Resource not found")
     db.delete(r); db.commit(); return {"ok":True}
-
-
-# ---------------------------------------------------------------------------
-# Account features used by the current frontend (planner, bookmarks,
-# preferences, achievements and private study-material uploads).
-# ---------------------------------------------------------------------------
-def _task_dict(t: PlannerTask):
-    return {"id":t.id,"title":t.title,"date":t.task_date,"minutes":t.minutes,"done":bool(t.done)}
-
-@app.get("/api/planner")
-def get_planner(db: Session = Depends(db), u: User = Depends(auth_user)):
-    return [_task_dict(t) for t in db.query(PlannerTask).filter(PlannerTask.user_id==u.id).order_by(PlannerTask.task_date.asc(), PlannerTask.id.asc()).all()]
-
-@app.post("/api/planner")
-def add_planner(payload: dict, db: Session = Depends(db), u: User = Depends(auth_user)):
-    title = str(payload.get("title","")).strip()
-    task_date = str(payload.get("date","")).strip()
-    try:
-        datetime.strptime(task_date, "%Y-%m-%d")
-        minutes = int(payload.get("minutes",60))
-    except (ValueError, TypeError):
-        raise HTTPException(400, "Enter a valid date and duration.")
-    if not title or len(title)>180 or not 5 <= minutes <= 1440:
-        raise HTTPException(400, "Task title or duration is invalid.")
-    task = PlannerTask(user_id=u.id,title=title,task_date=task_date,minutes=minutes)
-    db.add(task); db.commit(); db.refresh(task)
-    return _task_dict(task)
-
-@app.patch("/api/planner/{task_id}")
-def update_planner(task_id: int, done: bool = Query(...), db: Session = Depends(db), u: User = Depends(auth_user)):
-    task = db.query(PlannerTask).filter(PlannerTask.id==task_id,PlannerTask.user_id==u.id).first()
-    if not task: raise HTTPException(404,"Study task not found.")
-    task.done = done; db.commit()
-    return _task_dict(task)
-
-@app.delete("/api/planner/{task_id}")
-def delete_planner(task_id: int, db: Session = Depends(db), u: User = Depends(auth_user)):
-    task = db.query(PlannerTask).filter(PlannerTask.id==task_id,PlannerTask.user_id==u.id).first()
-    if not task: raise HTTPException(404,"Study task not found.")
-    db.delete(task); db.commit()
-    return {"ok":True}
-
-@app.get("/api/bookmarks")
-def get_bookmarks(db: Session = Depends(db), u: User = Depends(auth_user)):
-    return [{"id":b.id,"title":b.title,"url":b.url,"description":b.description} for b in db.query(UserBookmark).filter(UserBookmark.user_id==u.id).order_by(UserBookmark.created_at.desc()).all()]
-
-@app.post("/api/bookmarks")
-def add_bookmark(payload: dict, db: Session = Depends(db), u: User = Depends(auth_user)):
-    title=str(payload.get("title","")).strip()
-    url=str(payload.get("url","")).strip()
-    description=str(payload.get("description","")).strip()
-    if not title or not url or not re.match(r"^https?://",url,re.I):
-        raise HTTPException(400,"A title and valid HTTP(S) resource URL are required.")
-    existing=db.query(UserBookmark).filter(UserBookmark.user_id==u.id,UserBookmark.url==url).first()
-    if existing: return {"id":existing.id,"title":existing.title,"url":existing.url,"description":existing.description}
-    item=UserBookmark(user_id=u.id,title=title[:200],url=url,description=description)
-    db.add(item); db.commit(); db.refresh(item)
-    return {"id":item.id,"title":item.title,"url":item.url,"description":item.description}
-
-@app.delete("/api/bookmarks/{bookmark_id}")
-def delete_bookmark(bookmark_id: int, db: Session = Depends(db), u: User = Depends(auth_user)):
-    item=db.query(UserBookmark).filter(UserBookmark.id==bookmark_id,UserBookmark.user_id==u.id).first()
-    if not item: raise HTTPException(404,"Bookmark not found.")
-    db.delete(item); db.commit()
-    return {"ok":True}
-
-@app.get("/api/preferences")
-def get_preferences(db: Session = Depends(db), u: User = Depends(auth_user)):
-    p=db.query(UserPreference).filter(UserPreference.user_id==u.id).first()
-    return {"theme":p.theme if p else "light","compact":bool(p.compact) if p else False}
-
-@app.put("/api/preferences")
-def put_preferences(payload: dict, db: Session = Depends(db), u: User = Depends(auth_user)):
-    theme=payload.get("theme","light")
-    compact=payload.get("compact",False)
-    if theme not in ("light","dark") or not isinstance(compact,bool):
-        raise HTTPException(400,"Invalid appearance preference.")
-    p=db.query(UserPreference).filter(UserPreference.user_id==u.id).first()
-    if not p:
-        p=UserPreference(user_id=u.id,theme=theme,compact=compact); db.add(p)
-    else:
-        p.theme=theme; p.compact=compact
-    db.commit()
-    return {"theme":theme,"compact":compact}
-
-@app.get("/api/achievements")
-def get_achievements(db: Session = Depends(db), u: User = Depends(auth_user)):
-    attempts=db.query(Attempt).filter(Attempt.user_id==u.id).order_by(Attempt.created_at.asc()).all()
-    badges=[
-      {"id":"first_session","title":"First session","unlocked":len(attempts)>=1},
-      {"id":"five_sessions","title":"Five sessions","unlocked":len(attempts)>=5},
-      {"id":"high_score","title":"High score","unlocked":any(float(a.percentage)>=80 for a in attempts)},
-      {"id":"streak3","title":"Three-day streak","unlocked":False},
-      {"id":"xp500","title":"500 learning XP","unlocked":len(attempts)*100>=500}
-    ]
-    xp=len(attempts)*100
-    return {"xp":xp,"streak":0,"badges":badges,"unlocked":sum(1 for b in badges if b["unlocked"])}
-
-@app.get("/api/materials")
-def list_personal_materials(db: Session = Depends(db), u: User = Depends(auth_user)):
-    rows=db.query(PersonalMaterial).filter(PersonalMaterial.user_id==u.id).order_by(PersonalMaterial.created_at.desc()).all()
-    return [{"id":m.id,"filename":m.filename,"file_type":m.file_type,"characters_extracted":len(m.text or ""),"created_at":m.created_at.isoformat()} for m in rows]
-
-@app.post("/api/materials/upload")
-async def upload_personal_material(file: UploadFile = File(...), db: Session = Depends(db), u: User = Depends(auth_user)):
-    filename=os.path.basename(file.filename or "study-material")
-    content=await file.read()
-    if not content: raise HTTPException(400,"The selected file is empty.")
-    if len(content)>12*1024*1024: raise HTTPException(413,"Maximum file size is 12 MB.")
-    extracted, ext=extract_document_text(filename,content)
-    if ext not in (".pdf",".docx",".pptx"): raise HTTPException(400,"Only PDF, DOCX and PPTX files are supported.")
-    material=PersonalMaterial(user_id=u.id,filename=filename,file_type=ext.lstrip("."),text=extracted or "")
-    db.add(material); db.commit(); db.refresh(material)
-    return {"id":material.id,"filename":material.filename,"characters_extracted":len(material.text)}
-
-@app.get("/api/materials/{material_id}")
-def get_personal_material(material_id: int, db: Session = Depends(db), u: User = Depends(auth_user)):
-    m=db.query(PersonalMaterial).filter(PersonalMaterial.id==material_id,PersonalMaterial.user_id==u.id).first()
-    if not m: raise HTTPException(404,"Study material not found.")
-    return {"id":m.id,"filename":m.filename,"text":m.text}
-
-@app.delete("/api/materials/{material_id}")
-def delete_personal_material(material_id: int, db: Session = Depends(db), u: User = Depends(auth_user)):
-    m=db.query(PersonalMaterial).filter(PersonalMaterial.id==material_id,PersonalMaterial.user_id==u.id).first()
-    if not m: raise HTTPException(404,"Study material not found.")
-    db.delete(m); db.commit()
-    return {"ok":True}
-
-@app.delete("/api/admin/catalogue")
-def clear_course_catalogue(db: Session = Depends(db), u: User = Depends(admin_only)):
-    # Delete in dependency-safe order for databases where FK cascades are not enabled.
-    db.query(AttemptAnswer).delete(synchronize_session=False)
-    db.query(Question).delete(synchronize_session=False)
-    db.query(CourseMaterial).delete(synchronize_session=False)
-    db.query(Topic).delete(synchronize_session=False)
-    db.query(Course).delete(synchronize_session=False)
-    db.commit()
-    return {"ok":True}
